@@ -164,7 +164,8 @@ object SourceStore {
                 positionMs = f[3].toLongOrNull() ?: 0L,
                 durationMs = f[4].toLongOrNull() ?: 0L,
                 updatedAt = f[5].toLongOrNull() ?: 0L,
-                coverPath = f.getOrNull(6)?.takeIf { it.isNotBlank() }
+                // 旧版封面可能截在错误时间点，只保留新版生成的封面
+                coverPath = f.getOrNull(6)?.takeIf { it.isNotBlank() && it.endsWith("-v2.jpg") }
             )
         }.sortedByDescending { it.updatedAt }.toList()
     }

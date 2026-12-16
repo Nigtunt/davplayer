@@ -140,6 +140,10 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         subtitleTitles = []
         subtitleIndexes = []
         currentSubtitleIndex = -1
+        coverAttempted = false
+        coverToken += 1
+        coverGenerator?.cancelAllCGImageGeneration()
+        coverGenerator = nil
 
         let media = VLCMedia(url: url)
         // WebDAV 走网络，给一点缓冲；Basic 认证用 media option，避免密码出现在 URL 里
@@ -233,6 +237,7 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
                 pendingSeekMs = 0
                 player.time = VLCTime(int: Int32(target * 1000))
             }
+            scheduleCoverCaptureIfNeeded()
         case .paused:
             isBuffering = false
             isPlaying = false
@@ -256,6 +261,7 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         if player.isPlaying {
             if isBuffering { isBuffering = false }
             if !isPlaying { isPlaying = true }
+            scheduleCoverCaptureIfNeeded()
         }
 
         currentTime = max(0, Double(player.time.intValue) / 1000)
@@ -276,15 +282,28 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
             lastReportAt = now
             onProgress?(currentTime, duration, coverPath)
         }
+    }
 
-        if !coverAttempted && player.isPlaying && currentTime >= 2.5 {
-            coverAttempted = true
-            generateCover()
+    /// 真正开始播放后再等 2.5 秒截封面（对齐安卓端），
+    /// 避免续播时在 seek 生效前截到旧画面
+    private func scheduleCoverCaptureIfNeeded() {
+        guard !coverAttempted else { return }
+        coverAttempted = true
+        let token = coverToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            guard let self, self.coverToken == token else { return }
+            if !self.player.isPlaying && self.currentTime < 0.5 {
+                // 还在缓冲/没出画面，稍后重试
+                self.coverAttempted = false
+                self.scheduleCoverCaptureIfNeeded()
+                return
+            }
+            self.generateCover()
         }
     }
 
     /// 生成封面：优先直接截当前渲染画面（和安卓端一致，对 MKV/RMVB 等容器也有效），
-    /// 截不到（例如 OpenGL 图层无法快照）再用 AVFoundation 后台抽帧。
+    /// 截不到（例如 OpenGL 图层无法快照）再用 AVFoundation 按当前播放位置抽帧。
     /// 不用 VLCKit 的 saveVideoSnapshot：部分流上会抛 Objective-C 异常导致进程崩溃。
     private func generateCover() {
         guard let mediaURL, let sourceURL else { return }
@@ -295,17 +314,36 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
             return
         }
 
+        let position = coverPosition()
         if let frame = captureRenderedFrame(), saveCoverImage(frame, to: path) {
             coverPath = path
             onProgress?(currentTime, duration, path)
-            PlayerBridge.shared.log(message: "封面已生成（渲染画面）")
+            PlayerBridge.shared.log(message: "封面已生成（渲染画面）@\(Int(position))s")
             return
         }
 
-        generateCoverViaAVFoundation(mediaURL: mediaURL, sourceURL: sourceURL, path: path)
+        generateCoverViaAVFoundation(
+            mediaURL: mediaURL,
+            sourceURL: sourceURL,
+            path: path,
+            position: position
+        )
     }
 
-    private func generateCoverViaAVFoundation(mediaURL: URL, sourceURL: URL, path: String) {
+    private func coverPosition() -> Double {
+        guard currentTime.isFinite, currentTime > 0 else { return 0 }
+        if duration > 0 {
+            return min(currentTime, max(0, duration - 0.2))
+        }
+        return currentTime
+    }
+
+    private func generateCoverViaAVFoundation(
+        mediaURL: URL,
+        sourceURL: URL,
+        path: String,
+        position: Double
+    ) {
         var headers: [String: String] = [
             "User-Agent": "Mozilla/5.0 (iPad; CPU OS 17_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
             "Referer": mediaURL.absoluteString
@@ -320,18 +358,12 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: 320, height: 180)
-        generator.requestedTimeToleranceBefore = CMTime(seconds: 1, preferredTimescale: 600)
-        generator.requestedTimeToleranceAfter = CMTime(seconds: 1, preferredTimescale: 600)
+        generator.requestedTimeToleranceBefore = CMTime(seconds: 0.5, preferredTimescale: 600)
+        generator.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
         coverGenerator = generator
         let token = coverToken
 
-        let seconds: Double
-        if duration > 0 && duration < 5 {
-            seconds = max(0.0, duration * 0.5)
-        } else {
-            seconds = 2.5
-        }
-        let time = CMTime(seconds: seconds, preferredTimescale: 600)
+        let time = CMTime(seconds: position, preferredTimescale: 600)
         generator.generateCGImagesAsynchronously(forTimes: [NSValue(time: time)]) { [weak self] _, image, _, result, error in
             guard let self else { return }
             guard result == .succeeded, let image else {
@@ -356,7 +388,7 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
                 if saved {
                     self.coverPath = path
                     self.onProgress?(self.currentTime, self.duration, path)
-                    PlayerBridge.shared.log(message: "封面已生成（AVFoundation）")
+                    PlayerBridge.shared.log(message: "封面已生成（AVFoundation）@\(Int(position))s")
                 } else {
                     PlayerBridge.shared.log(message: "封面写入失败")
                 }
@@ -413,7 +445,7 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
                 total += Int(bytes[index + 0]) + Int(bytes[index + 1]) + Int(bytes[index + 2])
             }
             let average = total / (width * height * 3)
-            return average < 6
+            return average < 3
         }
     }
 
@@ -434,7 +466,8 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
             hash ^= UInt64(byte)
             hash = hash &* 1099511628211
         }
-        return dir.appendingPathComponent(String(hash, radix: 16) + ".jpg").path
+        // v2：旧版本截到的封面可能是错误时间点/旧画面，换后缀强制重新生成
+        return dir.appendingPathComponent(String(hash, radix: 16) + "-v2.jpg").path
     }
 
     // MARK: - VLCMediaPlayerDelegate
