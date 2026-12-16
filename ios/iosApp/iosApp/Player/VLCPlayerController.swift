@@ -1,5 +1,6 @@
 import AVFoundation
 import Combine
+import CoreGraphics
 import Foundation
 import MobileVLCKit
 import UIKit
@@ -282,8 +283,9 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         }
     }
 
-    /// 用 AVFoundation 在后台截一帧存成封面，避免 VLCKit 的 saveVideoSnapshot
-    /// 在部分流上抛 Objective-C 异常导致进程崩溃。
+    /// 生成封面：优先直接截当前渲染画面（和安卓端一致，对 MKV/RMVB 等容器也有效），
+    /// 截不到（例如 OpenGL 图层无法快照）再用 AVFoundation 后台抽帧。
+    /// 不用 VLCKit 的 saveVideoSnapshot：部分流上会抛 Objective-C 异常导致进程崩溃。
     private func generateCover() {
         guard let mediaURL, let sourceURL else { return }
         let path = Self.coverFilePath(for: sourceURL)
@@ -293,11 +295,23 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
             return
         }
 
+        if let frame = captureRenderedFrame(), saveCoverImage(frame, to: path) {
+            coverPath = path
+            onProgress?(currentTime, duration, path)
+            PlayerBridge.shared.log(message: "封面已生成（渲染画面）")
+            return
+        }
+
+        generateCoverViaAVFoundation(mediaURL: mediaURL, sourceURL: sourceURL, path: path)
+    }
+
+    private func generateCoverViaAVFoundation(mediaURL: URL, sourceURL: URL, path: String) {
         var headers: [String: String] = [
             "User-Agent": "Mozilla/5.0 (iPad; CPU OS 17_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
             "Referer": mediaURL.absoluteString
         ]
-        if !httpUser.isEmpty {
+        // 只对同域地址带 Basic 认证，避免网盘直链因多余 Authorization 头被拒
+        if !httpUser.isEmpty && mediaURL.host == sourceURL.host {
             let token = Data("\(httpUser):\(httpPass)".utf8).base64EncodedString()
             headers["Authorization"] = "Basic \(token)"
         }
@@ -342,12 +356,70 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
                 if saved {
                     self.coverPath = path
                     self.onProgress?(self.currentTime, self.duration, path)
-                    PlayerBridge.shared.log(message: "封面已生成")
+                    PlayerBridge.shared.log(message: "封面已生成（AVFoundation）")
                 } else {
                     PlayerBridge.shared.log(message: "封面写入失败")
                 }
             }
         }
+    }
+
+    /// 截取 VLC 渲染视图（drawHierarchy 能带上 OpenGL 图层内容）
+    private func captureRenderedFrame() -> UIImage? {
+        let bounds = videoView.bounds
+        guard bounds.width > 1, bounds.height > 1 else { return nil }
+        let capture = UIGraphicsImageRenderer(bounds: bounds).image { context in
+            if !videoView.drawHierarchy(in: bounds, afterScreenUpdates: true) {
+                videoView.layer.render(in: context.cgContext)
+            }
+        }
+        guard capture.cgImage != nil, !isMostlyBlack(capture) else { return nil }
+        let maxWidth: CGFloat = 320
+        let scale = min(1, maxWidth / capture.size.width)
+        let target = CGSize(
+            width: max(1, (capture.size.width * scale).rounded()),
+            height: max(1, (capture.size.height * scale).rounded())
+        )
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: target, format: format).image { _ in
+            capture.draw(in: CGRect(origin: .zero, size: target))
+        }
+    }
+
+    /// 纯黑画面通常是图层没被截到，避免把黑图当封面保存
+    private func isMostlyBlack(_ image: UIImage) -> Bool {
+        guard let cgImage = image.cgImage else { return true }
+        let width = 8
+        let height = 8
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        return pixels.withUnsafeMutableBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            guard let context = CGContext(
+                data: base,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else {
+                return false
+            }
+            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+            let bytes = base.assumingMemoryBound(to: UInt8.self)
+            var total = 0
+            for index in stride(from: 0, to: width * height * 4, by: 4) {
+                total += Int(bytes[index + 0]) + Int(bytes[index + 1]) + Int(bytes[index + 2])
+            }
+            let average = total / (width * height * 3)
+            return average < 6
+        }
+    }
+
+    private func saveCoverImage(_ image: UIImage, to path: String) -> Bool {
+        guard let data = image.jpegData(compressionQuality: 0.85) else { return false }
+        return (try? data.write(to: URL(fileURLWithPath: path), options: .atomic)) != nil
     }
 
     /// 按原始播放地址生成稳定的封面缓存路径（重定向后的临时直链不能作为 key）
