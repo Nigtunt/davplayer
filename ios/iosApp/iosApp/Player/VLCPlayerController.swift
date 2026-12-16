@@ -34,9 +34,12 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
     private var desiredRate: Float = 1
     private var pendingSeekMs: Int64 = 0
     private var coverPath: String?
-    private var coverAttempted = false
     private var coverGenerator: AVAssetImageGenerator?
     private var coverToken = 0
+    private var playStartedAt: TimeInterval = 0
+    private var lastCoverUpdateAt: TimeInterval = 0
+    private var coverInFlight = false
+    private var avCoverRetryAfter: TimeInterval = 0
     private var lastReportAt: TimeInterval = 0
     private var resolveTask: URLSessionDataTask?
 
@@ -57,7 +60,10 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         httpPass = pass
         pendingSeekMs = startMs
         coverPath = nil
-        coverAttempted = false
+        playStartedAt = 0
+        lastCoverUpdateAt = 0
+        coverInFlight = false
+        avCoverRetryAfter = 0
         coverToken += 1
         coverGenerator?.cancelAllCGImageGeneration()
         coverGenerator = nil
@@ -140,7 +146,10 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         subtitleTitles = []
         subtitleIndexes = []
         currentSubtitleIndex = -1
-        coverAttempted = false
+        playStartedAt = 0
+        lastCoverUpdateAt = 0
+        coverInFlight = false
+        avCoverRetryAfter = 0
         coverToken += 1
         coverGenerator?.cancelAllCGImageGeneration()
         coverGenerator = nil
@@ -237,7 +246,6 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
                 pendingSeekMs = 0
                 player.time = VLCTime(int: Int32(target * 1000))
             }
-            scheduleCoverCaptureIfNeeded()
         case .paused:
             isBuffering = false
             isPlaying = false
@@ -261,7 +269,6 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         if player.isPlaying {
             if isBuffering { isBuffering = false }
             if !isPlaying { isPlaying = true }
-            scheduleCoverCaptureIfNeeded()
         }
 
         currentTime = max(0, Double(player.time.intValue) / 1000)
@@ -278,50 +285,52 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         }
 
         let now = Date().timeIntervalSince1970
+        if player.isPlaying && playStartedAt == 0 {
+            playStartedAt = now
+        }
+        if player.isPlaying {
+            refreshCoverIfNeeded(now: now)
+        }
         if player.isPlaying && now - lastReportAt >= 5 {
             lastReportAt = now
             onProgress?(currentTime, duration, coverPath)
         }
     }
 
-    /// 真正开始播放后再等 2.5 秒截封面（对齐安卓端），
-    /// 避免续播时在 seek 生效前截到旧画面
-    private func scheduleCoverCaptureIfNeeded() {
-        guard !coverAttempted else { return }
-        coverAttempted = true
-        let token = coverToken
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
-            guard let self, self.coverToken == token else { return }
-            if !self.player.isPlaying && self.currentTime < 0.5 {
-                // 还在缓冲/没出画面，稍后重试
-                self.coverAttempted = false
-                self.scheduleCoverCaptureIfNeeded()
-                return
-            }
-            self.generateCover()
+    /// 首次在真正开始播放 2.5 秒后截封面（避免续播时 seek 未生效），之后每 5 秒
+    /// 按当前播放进度刷新一次封面
+    private func refreshCoverIfNeeded(now: TimeInterval) {
+        guard !coverInFlight else { return }
+        if lastCoverUpdateAt == 0 {
+            guard now - playStartedAt >= 2.5 else { return }
+        } else {
+            guard now - lastCoverUpdateAt >= 5 else { return }
         }
+        refreshCover(now: now)
     }
 
-    /// 生成封面：优先直接截当前渲染画面（和安卓端一致，对 MKV/RMVB 等容器也有效），
+    /// 生成/刷新封面：优先直接截当前渲染画面（和安卓端一致，对 MKV/RMVB 等容器也有效），
     /// 截不到（例如 OpenGL 图层无法快照）再用 AVFoundation 按当前播放位置抽帧。
     /// 不用 VLCKit 的 saveVideoSnapshot：部分流上会抛 Objective-C 异常导致进程崩溃。
-    private func generateCover() {
+    private func refreshCover(now: TimeInterval) {
         guard let mediaURL, let sourceURL else { return }
         let path = Self.coverFilePath(for: sourceURL)
-        if FileManager.default.fileExists(atPath: path) {
-            coverPath = path
-            onProgress?(currentTime, duration, path)
-            return
-        }
-
         let position = coverPosition()
+        lastCoverUpdateAt = now
+
         if let frame = captureRenderedFrame(), saveCoverImage(frame, to: path) {
+            avCoverRetryAfter = 0
             coverPath = path
             onProgress?(currentTime, duration, path)
-            PlayerBridge.shared.log(message: "封面已生成（渲染画面）@\(Int(position))s")
+            PlayerBridge.shared.log(message: "封面已更新（渲染画面）@\(Int(position))s")
             return
         }
 
+        // 渲染画面截不到时用 AVFoundation 兜底；失败后 30 秒内不再重复请求
+        if now < avCoverRetryAfter {
+            return
+        }
+        coverInFlight = true
         generateCoverViaAVFoundation(
             mediaURL: mediaURL,
             sourceURL: sourceURL,
@@ -371,6 +380,8 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
                 DispatchQueue.main.async {
                     guard self.coverToken == token else { return }
                     self.coverGenerator = nil
+                    self.coverInFlight = false
+                    self.avCoverRetryAfter = Date().timeIntervalSince1970 + 30
                     PlayerBridge.shared.log(message: "封面生成失败：\(reason)")
                 }
                 return
@@ -385,11 +396,14 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
             DispatchQueue.main.async {
                 guard self.coverToken == token else { return }
                 self.coverGenerator = nil
+                self.coverInFlight = false
                 if saved {
+                    self.avCoverRetryAfter = 0
                     self.coverPath = path
                     self.onProgress?(self.currentTime, self.duration, path)
-                    PlayerBridge.shared.log(message: "封面已生成（AVFoundation）@\(Int(position))s")
+                    PlayerBridge.shared.log(message: "封面已更新（AVFoundation）@\(Int(position))s")
                 } else {
+                    self.avCoverRetryAfter = Date().timeIntervalSince1970 + 30
                     PlayerBridge.shared.log(message: "封面写入失败")
                 }
             }

@@ -328,7 +328,8 @@ private fun VideoThumb(
     modifier: Modifier = Modifier,
     cornerRadius: Dp = 10.dp
 ) {
-    val cover = remember(progress?.coverPath, ComicStore.safeMode) {
+    // 封面文件会随播放进度被原地覆盖，用 updatedAt 作为 key 触发重新解码
+    val cover = remember(progress?.coverPath, progress?.updatedAt, ComicStore.safeMode) {
         if (ComicStore.safeMode) {
             null
         } else {

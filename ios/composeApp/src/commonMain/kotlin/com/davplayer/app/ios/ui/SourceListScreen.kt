@@ -272,7 +272,7 @@ fun HistoryRow(item: PlayProgress, sourceName: String, onClick: () -> Unit) {
 /** 视频预览图：有截帧封面用封面，否则用渐变占位 + 扩展名 + 进度条 */
 @Composable
 private fun HistoryThumb(item: PlayProgress) {
-    val cover = remember(item.coverPath, ComicStore.safeMode) {
+    val cover = remember(item.coverPath, item.updatedAt, ComicStore.safeMode) {
         if (ComicStore.safeMode) {
             null
         } else {
