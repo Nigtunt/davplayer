@@ -315,6 +315,24 @@ private struct InlinePlayerView: View {
                     .transition(.opacity)
             }
 
+            if longPressActive {
+                VStack {
+                    HStack(spacing: 4) {
+                        Image(systemName: "bolt.fill")
+                        Text("\(rateText(controller.rate)) 播放中")
+                    }
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color.black.opacity(0.6))
+                    .clipShape(Capsule())
+                    .padding(.top, 10)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+            }
+
             if let message = controller.errorMessage {
                 errorOverlay(message)
             }
@@ -439,6 +457,8 @@ private struct InlinePlayerView: View {
                 startPoint: .top,
                 endPoint: .bottom
             )
+            // 背景不能拦截手势，否则控制栏显示时点击/长按都落不到透明手势层上
+            .allowsHitTesting(false)
         )
     }
 

@@ -76,6 +76,7 @@ import com.davplayer.app.ios.data.AppLog
 import com.davplayer.app.ios.data.DavClient
 import com.davplayer.app.ios.data.DavEntry
 import com.davplayer.app.ios.data.DavSource
+import com.davplayer.app.ios.data.PlayProgress
 import com.davplayer.app.ios.data.SourceStore
 import com.davplayer.app.ios.data.davParentPath
 import com.davplayer.app.ios.data.davTargetPath
@@ -314,6 +315,7 @@ fun BrowserScreen(
                     )
                     HorizontalDivider(color = Hairline, thickness = 1.dp)
                     DirectoryList(
+                        sourceId = source.id,
                         folders = folders,
                         files = filteredFiles,
                         filter = filter,
@@ -369,6 +371,7 @@ fun BrowserScreen(
                 )
                 HorizontalDivider(color = Hairline, thickness = 1.dp)
                 DirectoryList(
+                    sourceId = source.id,
                     folders = folders,
                     files = filteredFiles,
                     filter = filter,
@@ -515,6 +518,7 @@ fun BrowserScreen(
 
 @Composable
 private fun DirectoryList(
+    sourceId: String,
     folders: List<DavEntry>,
     files: List<DavEntry>,
     filter: BrowseFilter,
@@ -584,6 +588,7 @@ private fun DirectoryList(
                                 DavGridCard(
                                     entry = entry,
                                     selected = entry.href == selectedHref,
+                                    progress = SourceStore.progressFor(sourceId, entry.href),
                                     onClick = { onOpen(entry) },
                                     modifier = Modifier.weight(1f)
                                 )
@@ -596,6 +601,7 @@ private fun DirectoryList(
                         SwipeableDavRow(
                             entry = entry,
                             selected = entry.href == selectedHref,
+                            progress = SourceStore.progressFor(sourceId, entry.href),
                             rowBackground = rowBackground,
                             onClick = { onOpen(entry) },
                             onDelete = { onDelete(entry) },
@@ -626,13 +632,14 @@ private fun BrowseSectionTitle(title: String, count: Int) {
 private fun SwipeableDavRow(
     entry: DavEntry,
     selected: Boolean,
+    progress: PlayProgress?,
     rowBackground: Color,
     onClick: () -> Unit,
     onDelete: () -> Unit,
     onMove: () -> Unit
 ) {
     if (entry.isDir) {
-        DavRow(entry, selected, onClick)
+        DavRow(entry, selected, onClick = onClick)
         return
     }
 
@@ -692,6 +699,7 @@ private fun SwipeableDavRow(
             DavRow(
                 entry = entry,
                 selected = selected,
+                progress = progress,
                 onClick = {
                     if (dragOffset < -1f) settle(0f) else onClick()
                 }

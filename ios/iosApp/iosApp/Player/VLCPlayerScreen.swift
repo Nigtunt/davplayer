@@ -102,6 +102,24 @@ struct VLCPlayerScreen: View {
                     .transition(.opacity)
             }
 
+            if longPressActive {
+                VStack {
+                    HStack(spacing: 5) {
+                        Image(systemName: "bolt.fill")
+                        Text("\(rateText(controller.rate)) 播放中")
+                    }
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.6))
+                    .clipShape(Capsule())
+                    .padding(.top, 56)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+            }
+
             if let message = controller.errorMessage {
                 errorOverlay(message)
             }
@@ -253,6 +271,9 @@ struct VLCPlayerScreen: View {
                 endPoint: .bottom
             )
             .ignoresSafeArea()
+            // 背景不能拦截手势：否则控制栏显示时再点画面/长按都落在渐变层上，
+            // 透明手势层收不到事件，就无法收起控制栏或触发 2x 加速。
+            .allowsHitTesting(false)
         )
     }
 

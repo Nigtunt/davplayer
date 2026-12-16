@@ -26,6 +26,7 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
     /// 进度回调：position / duration（秒）/ 本地封面路径
     var onProgress: ((Double, Double, String?) -> Void)?
 
+    private var sourceURL: URL?
     private var mediaURL: URL?
     private var httpUser = ""
     private var httpPass = ""
@@ -33,6 +34,8 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
     private var pendingSeekMs: Int64 = 0
     private var coverPath: String?
     private var coverAttempted = false
+    private var coverGenerator: AVAssetImageGenerator?
+    private var coverToken = 0
     private var lastReportAt: TimeInterval = 0
     private var resolveTask: URLSessionDataTask?
 
@@ -47,12 +50,16 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
     // MARK: - 生命周期
 
     func start(url: URL, user: String, pass: String, startMs: Int64 = 0) {
+        sourceURL = url
         mediaURL = url
         httpUser = user
         httpPass = pass
         pendingSeekMs = startMs
         coverPath = nil
         coverAttempted = false
+        coverToken += 1
+        coverGenerator?.cancelAllCGImageGeneration()
+        coverGenerator = nil
         lastReportAt = 0
         activateAudioSession()
 
@@ -77,6 +84,9 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
     func stop() {
         resolveTask?.cancel()
         resolveTask = nil
+        coverToken += 1
+        coverGenerator?.cancelAllCGImageGeneration()
+        coverGenerator = nil
         // 退出前再报一次最终进度
         onProgress?(currentTime, duration, coverPath)
         player.stop()
@@ -267,27 +277,92 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         }
 
         if !coverAttempted && player.isPlaying && currentTime >= 2.5 {
-            // VLCKit 的 saveVideoSnapshotAt 在部分流/解码器上会抛 NSException，
-            // Swift 无法 catch，会直接 SIGABRT。先关闭自动截帧，封面用占位图。
             coverAttempted = true
+            generateCover()
         }
     }
 
+    /// 用 AVFoundation 在后台截一帧存成封面，避免 VLCKit 的 saveVideoSnapshot
+    /// 在部分流上抛 Objective-C 异常导致进程崩溃。
     private func generateCover() {
-        guard let mediaURL else { return }
-        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("covers", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-
-        let name = String(abs(mediaURL.absoluteString.hashValue))
-        let path = dir.appendingPathComponent("\(name).jpg").path
-        if !FileManager.default.fileExists(atPath: path) {
-            player.saveVideoSnapshot(at: path, withWidth: 320, andHeight: 180)
-        }
+        guard let mediaURL, let sourceURL else { return }
+        let path = Self.coverFilePath(for: sourceURL)
         if FileManager.default.fileExists(atPath: path) {
             coverPath = path
-            onProgress?(currentTime, duration, coverPath)
+            onProgress?(currentTime, duration, path)
+            return
         }
+
+        var headers: [String: String] = [
+            "User-Agent": "Mozilla/5.0 (iPad; CPU OS 17_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+            "Referer": mediaURL.absoluteString
+        ]
+        if !httpUser.isEmpty {
+            let token = Data("\(httpUser):\(httpPass)".utf8).base64EncodedString()
+            headers["Authorization"] = "Basic \(token)"
+        }
+
+        let asset = AVURLAsset(url: mediaURL, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 320, height: 180)
+        generator.requestedTimeToleranceBefore = CMTime(seconds: 1, preferredTimescale: 600)
+        generator.requestedTimeToleranceAfter = CMTime(seconds: 1, preferredTimescale: 600)
+        coverGenerator = generator
+        let token = coverToken
+
+        let seconds: Double
+        if duration > 0 && duration < 5 {
+            seconds = max(0.0, duration * 0.5)
+        } else {
+            seconds = 2.5
+        }
+        let time = CMTime(seconds: seconds, preferredTimescale: 600)
+        generator.generateCGImagesAsynchronously(forTimes: [NSValue(time: time)]) { [weak self] _, image, _, result, error in
+            guard let self else { return }
+            guard result == .succeeded, let image else {
+                let reason = error?.localizedDescription ?? "unknown"
+                DispatchQueue.main.async {
+                    guard self.coverToken == token else { return }
+                    self.coverGenerator = nil
+                    PlayerBridge.shared.log(message: "封面生成失败：\(reason)")
+                }
+                return
+            }
+            let jpeg = UIImage(cgImage: image).jpegData(compressionQuality: 0.85)
+            let saved: Bool
+            if let jpeg, (try? jpeg.write(to: URL(fileURLWithPath: path), options: .atomic)) != nil {
+                saved = true
+            } else {
+                saved = false
+            }
+            DispatchQueue.main.async {
+                guard self.coverToken == token else { return }
+                self.coverGenerator = nil
+                if saved {
+                    self.coverPath = path
+                    self.onProgress?(self.currentTime, self.duration, path)
+                    PlayerBridge.shared.log(message: "封面已生成")
+                } else {
+                    PlayerBridge.shared.log(message: "封面写入失败")
+                }
+            }
+        }
+    }
+
+    /// 按原始播放地址生成稳定的封面缓存路径（重定向后的临时直链不能作为 key）
+    private static func coverFilePath(for url: URL) -> String {
+        let fm = FileManager.default
+        let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? fm.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        let dir = base.appendingPathComponent("covers", isDirectory: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        var hash: UInt64 = 14695981039346656037
+        for byte in url.absoluteString.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 1099511628211
+        }
+        return dir.appendingPathComponent(String(hash, radix: 16) + ".jpg").path
     }
 
     // MARK: - VLCMediaPlayerDelegate
