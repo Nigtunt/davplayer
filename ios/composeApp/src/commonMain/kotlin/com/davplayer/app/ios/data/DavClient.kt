@@ -158,6 +158,10 @@ class DavClient(baseUrl: String, private val user: String, private val pass: Str
     }
 
     suspend fun move(from: String, to: String): Unit = withContext(Dispatchers.Default) {
+        // OpenList/AList 优先走网页端同款 /api/fs/move：不经过 WebDAV MOVE 的
+        // 回滚备份逻辑（部分网盘驱动会 500，且大文件会额外做一次服务端复制）。
+        // 非 OpenList 服务端首次尝试失败后自动禁用，继续走标准 WebDAV MOVE。
+        if (moveViaOpenListApi(from, to)) return@withContext
         val destination = url(to)
         AppLog.info("WebDAV", "MOVE $from -> $to (Destination=$destination)")
         val response = http.request(url(from)) {
@@ -173,9 +177,6 @@ class DavClient(baseUrl: String, private val user: String, private val pass: Str
         }
         val body = runCatching { response.bodyAsText() }.getOrNull().orEmpty().trim().take(200)
         AppLog.error("WebDAV", "MOVE $from -> $to HTTP $status $body")
-        // OpenList 4.2.8+ 的 WebDAV MOVE 会先做回滚备份，部分网盘驱动上会 500；
-        // 网页端走 /api/fs/move（不经过备份逻辑）可以成功，这里做同样的兜底。
-        if (status == 500 && moveViaOpenListApi(from, to)) return@withContext
         throw IllegalStateException(
             buildString {
                 append("移动失败：HTTP $status")
