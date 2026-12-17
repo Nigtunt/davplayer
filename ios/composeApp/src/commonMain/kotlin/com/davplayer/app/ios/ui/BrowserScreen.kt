@@ -802,7 +802,13 @@ private fun MoveDirectoryDialog(
                     Spacer(Modifier.weight(1f))
                     TextButton(onClick = { reload++ }) { Text("刷新") }
                 }
-                val currentDirs = dirs
+                val currentDirs = dirs?.filterNot { dir ->
+                    // 文件夹不能移动到自身或其子目录里
+                    entry.isDir && (
+                        dir.href.trimEnd('/') == entry.href.trimEnd('/') ||
+                            dir.href.trimEnd('/').startsWith(entry.href.trimEnd('/') + "/")
+                        )
+                }
                 when {
                     error != null -> Text("加载失败：$error", color = Danger, fontSize = 12.sp)
                     currentDirs == null -> Box(

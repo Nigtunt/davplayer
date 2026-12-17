@@ -237,16 +237,25 @@ class WebDavClient(baseUrl: String, username: String, password: String) {
     }
 
     suspend fun move(from: String, to: String) = withContext(Dispatchers.IO) {
+        val destination = fileUrl(to)
         val builder = Request.Builder()
             .url(fileUrl(from))
             .method("MOVE", null)
-            .header("Destination", fileUrl(to))
+            .header("Destination", destination)
             .header("Overwrite", "T")
         authHeaders().forEach { (k, v) -> builder.header(k, v) }
         http.newCall(builder.build()).execute().use { resp ->
             if (resp.code !in 200..299) {
-                throw IOException("移动失败: HTTP ${resp.code} ${resp.message}")
+                val body = runCatching { resp.body?.string() }.getOrNull().orEmpty().trim().take(200)
+                AppLog.log("HTTP", "MOVE $from -> $to (Destination=$destination) → ${resp.code} $body")
+                throw IOException(
+                    buildString {
+                        append("移动失败: HTTP ${resp.code} ${resp.message}")
+                        if (body.isNotEmpty()) append("（$body）")
+                    }
+                )
             }
+            AppLog.log("HTTP", "MOVE $from -> $to → ${resp.code}")
         }
     }
 

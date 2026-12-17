@@ -748,6 +748,7 @@ fun BrowseScreen(
                             settings.setLastMovePath(source.id, dir)
                             moveTarget = null
                             listCache.remove(path)
+                            listCache.remove(dir)
                             entries = entries?.filterNot { it.href == target.href }
                             refreshTick++
                         }

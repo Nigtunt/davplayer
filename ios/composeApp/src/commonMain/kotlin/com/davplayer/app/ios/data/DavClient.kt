@@ -135,16 +135,24 @@ class DavClient(baseUrl: String, private val user: String, private val pass: Str
     }
 
     suspend fun move(from: String, to: String): Unit = withContext(Dispatchers.Default) {
+        val destination = url(to)
+        AppLog.info("WebDAV", "MOVE $from -> $to (Destination=$destination)")
         val response = http.request(url(from)) {
             method = HttpMethod("MOVE")
-            header("Destination", url(to))
+            header("Destination", destination)
             header("Overwrite", "T")
             authHeader?.let { header(HttpHeaders.Authorization, it) }
         }
         val status = response.status.value
         if (status !in 200..299) {
-            AppLog.error("WebDAV", "MOVE $from -> $to HTTP $status")
-            throw IllegalStateException("移动失败：HTTP $status")
+            val body = runCatching { response.bodyAsText() }.getOrNull().orEmpty().trim().take(200)
+            AppLog.error("WebDAV", "MOVE $from -> $to HTTP $status $body")
+            throw IllegalStateException(
+                buildString {
+                    append("移动失败：HTTP $status")
+                    if (body.isNotEmpty()) append("（$body）")
+                }
+            )
         }
         AppLog.info("WebDAV", "MOVE $from -> $to HTTP $status")
     }
@@ -239,7 +247,9 @@ fun davTargetPath(dir: String, entry: DavEntry): String {
     val leaf = entry.href.trimEnd('/').substringAfterLast('/').ifBlank {
         percentEncode(entry.name)
     }
-    return dir.trimEnd('/') + "/" + leaf
+    val base = dir.trimEnd('/') + "/" + leaf
+    // 集合 MOVE 的 Destination 保留尾部斜杠，兼容更严格的 WebDAV 服务端
+    return if (entry.isDir) "$base/" else base
 }
 
 /** 把 http://host/dav/x 归一化成 /dav/x */
