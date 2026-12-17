@@ -62,7 +62,7 @@ class DavClient(baseUrl: String, private val user: String, private val pass: Str
     private val authHeader: String? =
         if (user.isBlank()) null else "Basic " + base64("$user:$pass")
 
-    /** WebDAV 前缀（如 /dav）与同源 OpenList/AList API 根地址；WebDAV MOVE 500 时兜底用 */
+    /** WebDAV 前缀（如 /dav）与同源 OpenList/AList API 根地址；移动直接走 API */
     private val davPrefix: String? = rootPath.indexOf("/dav/").takeIf { it >= 0 }?.let {
         rootPath.substring(0, it + 4)
     }
@@ -70,7 +70,6 @@ class DavClient(baseUrl: String, private val user: String, private val pass: Str
         origin + rootPath.substring(0, it)
     }
     private var openListToken: String? = null
-    private var openListFallbackDisabled = false
 
     /**
      * 播放器需要独立的认证信息：VLCKit 通过 media option 传 Basic 认证，
@@ -158,31 +157,9 @@ class DavClient(baseUrl: String, private val user: String, private val pass: Str
     }
 
     suspend fun move(from: String, to: String): Unit = withContext(Dispatchers.Default) {
-        // OpenList/AList 优先走网页端同款 /api/fs/move：不经过 WebDAV MOVE 的
+        // 直接走 OpenList/AList 网页端同款 /api/fs/move：不经过 WebDAV MOVE 的
         // 回滚备份逻辑（部分网盘驱动会 500，且大文件会额外做一次服务端复制）。
-        // 非 OpenList 服务端首次尝试失败后自动禁用，继续走标准 WebDAV MOVE。
-        if (moveViaOpenListApi(from, to)) return@withContext
-        val destination = url(to)
-        AppLog.info("WebDAV", "MOVE $from -> $to (Destination=$destination)")
-        val response = http.request(url(from)) {
-            method = HttpMethod("MOVE")
-            header("Destination", destination)
-            header("Overwrite", "T")
-            authHeader?.let { header(HttpHeaders.Authorization, it) }
-        }
-        val status = response.status.value
-        if (status in 200..299) {
-            AppLog.info("WebDAV", "MOVE $from -> $to HTTP $status")
-            return@withContext
-        }
-        val body = runCatching { response.bodyAsText() }.getOrNull().orEmpty().trim().take(200)
-        AppLog.error("WebDAV", "MOVE $from -> $to HTTP $status $body")
-        throw IllegalStateException(
-            buildString {
-                append("移动失败：HTTP $status")
-                if (body.isNotEmpty()) append("（$body）")
-            }
-        )
+        moveViaOpenListApi(from, to)
     }
 
     /** WebDAV 路径（/dav/115/xxx）→ OpenList API 路径（/115/xxx，已解码） */
@@ -193,74 +170,88 @@ class DavClient(baseUrl: String, private val user: String, private val pass: Str
         return percentDecode(path.removePrefix(prefix)).trimEnd('/').ifEmpty { "/" }
     }
 
-    /** WebDAV MOVE 返回 500 时尝试 OpenList/AList 网页端同款接口 */
-    private suspend fun moveViaOpenListApi(from: String, to: String): Boolean {
-        val api = apiBase ?: return false
-        if (openListFallbackDisabled || user.isBlank()) return false
-        val src = apiPathOf(from) ?: return false
-        val dst = apiPathOf(to) ?: return false
-        if (src == dst) return false
+    /** 直接调用 OpenList/AList 的登录与移动接口 */
+    private suspend fun moveViaOpenListApi(from: String, to: String) {
+        val api = apiBase
+            ?: throw IllegalStateException("移动失败：当前地址不是 OpenList/AList 的 /dav 地址")
+        if (user.isBlank()) throw IllegalStateException("移动失败：未配置 OpenList 用户名")
+        val src = apiPathOf(from)
+            ?: throw IllegalStateException("移动失败：无法解析源路径 $from")
+        val dst = apiPathOf(to)
+            ?: throw IllegalStateException("移动失败：无法解析目标路径 $to")
+        if (src == dst) throw IllegalStateException("移动失败：源路径与目标路径相同")
         val name = src.substringAfterLast('/')
-        if (name.isBlank()) return false
+        if (name.isBlank()) throw IllegalStateException("移动失败：无法解析文件名 $from")
         val srcDir = src.substringBeforeLast('/', "").ifBlank { "/" }
         val dstDir = dst.substringBeforeLast('/', "").ifBlank { "/" }
-        return try {
-            val token = openListToken ?: run {
-                val resp = http.post("$api/api/auth/login") {
-                    contentType(ContentType.Application.Json)
-                    setBody(
-                        buildJsonObject {
-                            put("username", user)
-                            put("password", pass)
-                        }.toString()
-                    )
-                }
-                val status = resp.status.value
-                val text = resp.bodyAsText()
-                val obj = runCatching { apiJson.parseToJsonElement(text).jsonObject }.getOrNull()
-                val t = obj?.get("data")?.let { runCatching { it.jsonObject }.getOrNull() }
-                    ?.get("token")?.jsonPrimitive?.contentOrNull.orEmpty()
-                if (status !in 200..299 || t.isBlank()) {
-                    openListFallbackDisabled = true
-                    val code = obj?.get("code")?.let { runCatching { it.jsonPrimitive.intOrNull }.getOrNull() }
-                    AppLog.error("WebDAV", "OpenList API 登录失败 HTTP $status code=$code")
-                    return false
-                }
-                openListToken = t
-                t
-            }
-            val resp = http.post("$api/api/fs/move") {
-                header(HttpHeaders.Authorization, token)
+
+        val token = openListToken ?: run {
+            val resp = http.post("$api/api/auth/login") {
                 contentType(ContentType.Application.Json)
                 setBody(
                     buildJsonObject {
-                        put("src_dir", srcDir)
-                        put("dst_dir", dstDir)
-                        put("names", buildJsonArray { add(JsonPrimitive(name)) })
-                        put("overwrite", true)
+                        put("username", user)
+                        put("password", pass)
                     }.toString()
                 )
             }
             val status = resp.status.value
-            val text = resp.bodyAsText().trim()
+            val text = resp.bodyAsText()
             val obj = runCatching { apiJson.parseToJsonElement(text).jsonObject }.getOrNull()
-            val code = obj?.get("code")?.let {
-                runCatching { it.jsonPrimitive.intOrNull }.getOrNull()
-            } ?: status
-            if (status in 200..299 && code == 200) {
-                AppLog.info("WebDAV", "MOVE 经 OpenList API 成功 $srcDir/$name -> $dstDir")
-                true
-            } else {
-                val message = obj?.get("message")?.let {
+            val t = obj?.get("data")?.let { runCatching { it.jsonObject }.getOrNull() }
+                ?.get("token")?.jsonPrimitive?.contentOrNull.orEmpty()
+            if (status !in 200..299 || t.isBlank()) {
+                val code = obj?.get("code")?.let {
+                    runCatching { it.jsonPrimitive.intOrNull }.getOrNull()
+                } ?: status
+                val msg = obj?.get("message")?.let {
                     runCatching { it.jsonPrimitive.contentOrNull }.getOrNull()
                 }.orEmpty()
-                AppLog.error("WebDAV", "OpenList API 移动失败 HTTP $status code=$code $message")
-                false
+                AppLog.error("WebDAV", "OpenList API 登录失败 HTTP $status code=$code $msg")
+                throw IllegalStateException(
+                    buildString {
+                        append("移动失败：OpenList API 登录失败（HTTP $status")
+                        if (msg.isNotBlank()) append(" $msg")
+                        append("）")
+                    }
+                )
             }
-        } catch (e: Exception) {
-            AppLog.error("WebDAV", "OpenList API 移动异常：${e.message ?: "unknown"}")
-            false
+            openListToken = t
+            t
         }
+
+        val resp = http.post("$api/api/fs/move") {
+            header(HttpHeaders.Authorization, token)
+            contentType(ContentType.Application.Json)
+            setBody(
+                buildJsonObject {
+                    put("src_dir", srcDir)
+                    put("dst_dir", dstDir)
+                    put("names", buildJsonArray { add(JsonPrimitive(name)) })
+                    put("overwrite", true)
+                }.toString()
+            )
+        }
+        val status = resp.status.value
+        val text = resp.bodyAsText().trim()
+        val obj = runCatching { apiJson.parseToJsonElement(text).jsonObject }.getOrNull()
+        val code = obj?.get("code")?.let {
+            runCatching { it.jsonPrimitive.intOrNull }.getOrNull()
+        } ?: status
+        if (status in 200..299 && code == 200) {
+            AppLog.info("WebDAV", "MOVE 经 OpenList API 成功 $srcDir/$name -> $dstDir")
+            return
+        }
+        val message = obj?.get("message")?.let {
+            runCatching { it.jsonPrimitive.contentOrNull }.getOrNull()
+        }.orEmpty()
+        AppLog.error("WebDAV", "OpenList API 移动失败 HTTP $status code=$code $message")
+        throw IllegalStateException(
+            buildString {
+                append("移动失败：HTTP $status")
+                if (message.isNotBlank()) append(" $message")
+            }
+        )
     }
 }
 
