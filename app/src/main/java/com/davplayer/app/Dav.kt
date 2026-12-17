@@ -118,6 +118,16 @@ class WebDavClient(baseUrl: String, username: String, password: String) {
     /** 服务器上的 WebDAV 根路径（已编码），如 /dav/ */
     val rootPath: String = webDavRootPath(baseUrl)
 
+    /** WebDAV 前缀（如 /dav）与同源 OpenList/AList API 根地址；WebDAV MOVE 500 时兜底用 */
+    private val davPrefix: String? = rootPath.indexOf("/dav/").takeIf { it >= 0 }?.let {
+        rootPath.substring(0, it + 4)
+    }
+    private val apiBase: String? = rootPath.indexOf("/dav/").takeIf { it >= 0 }?.let {
+        origin + rootPath.substring(0, it)
+    }
+    private var openListToken: String? = null
+    private var openListFallbackDisabled = false
+
     private val http = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
@@ -244,18 +254,105 @@ class WebDavClient(baseUrl: String, username: String, password: String) {
             .header("Destination", destination)
             .header("Overwrite", "T")
         authHeaders().forEach { (k, v) -> builder.header(k, v) }
+        var errCode = 0
+        var errMessage = ""
+        var errBody = ""
         http.newCall(builder.build()).execute().use { resp ->
             if (resp.code !in 200..299) {
-                val body = runCatching { resp.body?.string() }.getOrNull().orEmpty().trim().take(200)
-                AppLog.log("HTTP", "MOVE $from -> $to (Destination=$destination) → ${resp.code} $body")
-                throw IOException(
-                    buildString {
-                        append("移动失败: HTTP ${resp.code} ${resp.message}")
-                        if (body.isNotEmpty()) append("（$body）")
-                    }
-                )
+                errCode = resp.code
+                errMessage = resp.message
+                errBody = runCatching { resp.body?.string() }.getOrNull().orEmpty().trim().take(200)
             }
-            AppLog.log("HTTP", "MOVE $from -> $to → ${resp.code}")
+        }
+        if (errCode == 0) {
+            AppLog.log("HTTP", "MOVE $from -> $to → 2xx")
+            return@withContext
+        }
+        AppLog.log("HTTP", "MOVE $from -> $to (Destination=$destination) → $errCode $errBody")
+        // OpenList 4.2.8+ 的 WebDAV MOVE 会先做回滚备份，部分网盘驱动上会 500；
+        // 网页端走 /api/fs/move（不经过备份逻辑）可以成功，这里做同样的兜底。
+        if (errCode == 500 && moveViaOpenListApi(from, to)) return@withContext
+        throw IOException(
+            buildString {
+                append("移动失败: HTTP $errCode $errMessage")
+                if (errBody.isNotEmpty()) append("（$errBody）")
+            }
+        )
+    }
+
+    private fun decodePercent(raw: String): String =
+        runCatching { URLDecoder.decode(raw.replace("+", "%2B"), "UTF-8") }.getOrDefault(raw)
+
+    /** WebDAV 路径（/dav/115/xxx）→ OpenList API 路径（/115/xxx，已解码） */
+    private fun apiPathOf(href: String): String? {
+        val prefix = davPrefix ?: return null
+        val path = davPathOf(href)
+        if (!path.startsWith("$prefix/")) return null
+        return decodePercent(path.removePrefix(prefix)).trimEnd('/').ifEmpty { "/" }
+    }
+
+    /** WebDAV MOVE 返回 500 时尝试 OpenList/AList 网页端同款接口 */
+    private fun moveViaOpenListApi(from: String, to: String): Boolean {
+        val api = apiBase ?: return false
+        if (openListFallbackDisabled || user.isBlank()) return false
+        val src = apiPathOf(from) ?: return false
+        val dst = apiPathOf(to) ?: return false
+        if (src == dst) return false
+        val name = src.substringAfterLast('/')
+        if (name.isBlank()) return false
+        val srcDir = src.substringBeforeLast('/', "").ifBlank { "/" }
+        val dstDir = dst.substringBeforeLast('/', "").ifBlank { "/" }
+        try {
+            val token = openListToken ?: run {
+                val body = org.json.JSONObject()
+                    .put("username", user)
+                    .put("password", pass)
+                    .toString()
+                    .toRequestBody("application/json; charset=utf-8".toMediaType())
+                http.newCall(
+                    Request.Builder().url("$api/api/auth/login").post(body).build()
+                ).execute().use { resp ->
+                    val text = runCatching { resp.body?.string() }.getOrNull().orEmpty()
+                    val json = runCatching { org.json.JSONObject(text) }.getOrNull()
+                    val t = json?.optJSONObject("data")?.optString("token").orEmpty()
+                    if (resp.code !in 200..299 || t.isBlank()) {
+                        openListFallbackDisabled = true
+                        AppLog.log("HTTP", "OpenList API 登录失败 HTTP ${resp.code} code=${json?.optInt("code")}")
+                        return false
+                    }
+                    openListToken = t
+                    t
+                }
+            }
+            val body = org.json.JSONObject()
+                .put("src_dir", srcDir)
+                .put("dst_dir", dstDir)
+                .put("names", org.json.JSONArray().put(name))
+                .put("overwrite", true)
+                .toString()
+                .toRequestBody("application/json; charset=utf-8".toMediaType())
+            http.newCall(
+                Request.Builder().url("$api/api/fs/move")
+                    .header("Authorization", token)
+                    .post(body)
+                    .build()
+            ).execute().use { resp ->
+                val text = runCatching { resp.body?.string() }.getOrNull().orEmpty().trim()
+                val json = runCatching { org.json.JSONObject(text) }.getOrNull()
+                val code = json?.optInt("code", resp.code) ?: resp.code
+                if (resp.code in 200..299 && code == 200) {
+                    AppLog.log("HTTP", "MOVE 经 OpenList API 成功 $srcDir/$name -> $dstDir")
+                    return true
+                }
+                AppLog.log(
+                    "HTTP",
+                    "OpenList API 移动失败 HTTP ${resp.code} code=$code ${json?.optString("message").orEmpty()}"
+                )
+                return false
+            }
+        } catch (e: Exception) {
+            AppLog.log("HTTP", "OpenList API 移动异常: ${e.javaClass.simpleName}: ${e.message}")
+            return false
         }
     }
 
