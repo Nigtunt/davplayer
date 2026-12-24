@@ -300,16 +300,16 @@ private fun ReaderContent(
     fun openNextBook(target: KomgaBook) {
         if (switchingBook) return
         switchingBook = true
-        scope.launch {
-            if (!markedCompleted) {
+        if (!markedCompleted) {
+            markedCompleted = true
+            lastWrittenPage = pageCount
+            syncScope.launch {
                 runCatching {
                     client.markReadProgress(bookId, page = pageCount, completed = true)
-                    lastWrittenPage = pageCount
-                    markedCompleted = true
                 }
             }
-            onOpenBook(target, mode)
         }
+        onOpenBook(target, mode)
     }
 
     fun jumpTo(index: Int) {
@@ -463,7 +463,7 @@ private fun ReaderContent(
 
             if (showNextBookDialog && nextBook != null) {
                 AlertDialog(
-                    onDismissRequest = { if (!switchingBook) showNextBookDialog = false },
+                    onDismissRequest = { showNextBookDialog = false },
                     title = { Text("已到最后一页") },
                     text = { Text("是否继续阅读同系列的下一本？\n\n${nextBook.title}") },
                     confirmButton = {
@@ -480,7 +480,6 @@ private fun ReaderContent(
                     },
                     dismissButton = {
                         TextButton(
-                            enabled = !switchingBook,
                             onClick = { showNextBookDialog = false }
                         ) {
                             Text("留在本页")

@@ -55,6 +55,7 @@ import coil.ImageLoader
 import coil.compose.AsyncImage
 import coil.compose.LocalImageLoader
 import coil.request.ImageRequest
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
@@ -337,14 +338,17 @@ private fun KomgaGlobalSearch(
         val version = state.reqVersion
         scope.launch {
             val updatedById = if (seriesId.isNotBlank()) {
-                runCatching { client.seriesBooks(seriesId).associateBy { it.id } }.getOrNull()
+                runCatching { client.seriesBooks(seriesId).associateBy { it.id } }
+                    .onFailure { if (it is CancellationException) throw it }
+                    .getOrNull()
             } else {
                 null
             }
             val map = updatedById ?: runCatching {
                 val b = client.book(bookId)
                 mapOf(b.id to b)
-            }.getOrNull() ?: return@launch
+            }.onFailure { if (it is CancellationException) throw it }
+                .getOrNull() ?: return@launch
             if (version != state.reqVersion) return@launch
             state.bookResults = state.bookResults.map { old -> map[old.id] ?: old }
         }
@@ -387,7 +391,7 @@ private fun KomgaGlobalSearch(
                                 search = q.ifBlank { null },
                                 readStatus = readStatus
                             )
-                        }
+                        }.onFailure { if (it is CancellationException) throw it }
                     }
                     val bDeferred = async {
                         runCatching {
@@ -397,7 +401,7 @@ private fun KomgaGlobalSearch(
                                 size = 30,
                                 readStatus = readStatus
                             )
-                        }
+                        }.onFailure { if (it is CancellationException) throw it }
                     }
                     sDeferred.await() to bDeferred.await()
                 }
@@ -459,6 +463,8 @@ private fun KomgaGlobalSearch(
                 state.seriesPage = nextPage + 1
                 state.seriesIsLast = r.isLast
                 state.seriesError = null
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 if (version == state.reqVersion) state.seriesError = e.message ?: "加载更多系列失败"
             } finally {
@@ -488,6 +494,8 @@ private fun KomgaGlobalSearch(
                 state.bookPage = nextPage + 1
                 state.bookIsLast = r.isLast
                 state.bookError = null
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 if (version == state.reqVersion) state.bookError = e.message ?: "加载更多漫画失败"
             } finally {
@@ -610,7 +618,7 @@ private fun KomgaGlobalSearch(
                     if (state.tab == 0) {
                         item(key = "header-series") {
                             Text(
-                                "系列 (${state.seriesTotal})",
+                                if (state.seriesError != null && state.seriesResults.isEmpty()) "系列" else "系列 (${state.seriesTotal})",
                                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
                             )
                         }
@@ -699,7 +707,7 @@ private fun KomgaGlobalSearch(
                         item(key = "header-books") {
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                "单本漫画 (${state.bookTotal})",
+                                if (state.bookError != null && state.bookResults.isEmpty()) "单本漫画" else "单本漫画 (${state.bookTotal})",
                                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
                             )
                         }
@@ -1315,6 +1323,8 @@ private fun KomgaSeriesList(
                 state.loaded = true
                 error = null
                 if (reset) gridState.scrollToItem(0)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 if (version == loadVersion) error = e.message
             } finally {
