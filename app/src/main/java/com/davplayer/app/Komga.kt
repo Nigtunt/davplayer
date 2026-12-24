@@ -77,18 +77,29 @@ class KomgaClient(baseUrl: String, email: String, pass: String) {
         }
         .build()
 
+    class KomgaHttpException(val code: Int, message: String) : IOException(message)
+
     private suspend fun getJson(path: String): String = withContext(Dispatchers.IO) {
         AppLog.log("Komga", "GET $base$path")
         http.newCall(Request.Builder().url("$base$path").build()).execute().use { r ->
-            if (r.code !in 200..299) throw IOException("Komga 请求失败: HTTP ${r.code}")
+            if (r.code !in 200..299) throw KomgaHttpException(r.code, "Komga 请求失败: HTTP ${r.code}")
             r.body?.string() ?: ""
+        }
+    }
+
+    private suspend fun getJsonOrNull(path: String): String? = withContext(Dispatchers.IO) {
+        AppLog.log("Komga", "GET $base$path")
+        http.newCall(Request.Builder().url("$base$path").build()).execute().use { r ->
+            if (r.code == 404) return@withContext null
+            if (r.code !in 200..299) throw KomgaHttpException(r.code, "Komga 请求失败: HTTP ${r.code}")
+            r.body?.string()
         }
     }
 
     private suspend fun postJson(path: String, body: String): String = withContext(Dispatchers.IO) {
         val requestBody = body.toRequestBody("application/json; charset=utf-8".toMediaType())
         http.newCall(Request.Builder().url("$base$path").post(requestBody).build()).execute().use { r ->
-            if (r.code !in 200..299) throw IOException("Komga 请求失败: HTTP ${r.code}")
+            if (r.code !in 200..299) throw KomgaHttpException(r.code, "Komga 请求失败: HTTP ${r.code}")
             r.body?.string() ?: ""
         }
     }
@@ -110,11 +121,15 @@ class KomgaClient(baseUrl: String, email: String, pass: String) {
         size: Int = 30,
         libraryId: String? = null,
         search: String? = null,
-        sort: String = "metadata.titleSort,asc"
+        sort: String = "metadata.titleSort,asc",
+        readStatus: List<String>? = null
     ): PagedResult<KomgaSeries> {
         val q = StringBuilder("/api/v1/series?page=$page&size=$size&sort=$sort")
         if (!libraryId.isNullOrBlank()) q.append("&library_id=").append(libraryId)
         if (!search.isNullOrBlank()) q.append("&search=").append(URLEncoder.encode(search, "UTF-8"))
+        readStatus?.forEach { status ->
+            if (status.isNotBlank()) q.append("&read_status=").append(URLEncoder.encode(status, "UTF-8"))
+        }
         return parseSeriesPage(getJson(q.toString()))
     }
 
@@ -147,6 +162,12 @@ class KomgaClient(baseUrl: String, email: String, pass: String) {
     suspend fun book(bookId: String): KomgaBook =
         parseBook(JSONObject(getJson("/api/v1/books/$bookId")))
 
+    /** 同一系列的下一本（无则返回 null） */
+    suspend fun nextBook(bookId: String): KomgaBook? =
+        getJsonOrNull("/api/v1/books/$bookId/next")?.takeIf { it.isNotBlank() }?.let {
+            parseBook(JSONObject(it))
+        }
+
     /** 历史页：官方 POST /api/v1/books/list 过滤 IN_PROGRESS / READ */
     suspend fun readBooks(size: Int = 200): List<KomgaBook> {
         val body = JSONObject()
@@ -158,10 +179,50 @@ class KomgaClient(baseUrl: String, email: String, pass: String) {
 
         val items = try {
             parseBookPage(postJson("/api/v1/books/list?unpaged=true&size=$size", body)).items
-        } catch (e: IOException) {
+        } catch (e: KomgaHttpException) {
+            if (e.code != 404 && e.code != 405) throw e
             parseBookPage(getJson("/api/v1/books?read_status=IN_PROGRESS&read_status=READ&unpaged=true")).items
         }
         return items.sortedByDescending { it.progressTimestamp }
+    }
+
+    /** 全库单本漫画搜索：优先 POST /api/v1/books/list (fullTextSearch)，兼容旧版 GET /api/v1/books */
+    suspend fun searchBooks(
+        search: String,
+        page: Int = 0,
+        size: Int = 30,
+        readStatus: List<String>? = null
+    ): PagedResult<KomgaBook> {
+        val keyword = search.trim()
+        val validStatuses = readStatus?.filter { it.isNotBlank() }.orEmpty()
+        val payload = JSONObject().apply {
+            if (keyword.isNotEmpty()) put("fullTextSearch", keyword)
+            if (validStatuses.isNotEmpty()) {
+                val conditions = JSONArray().apply {
+                    validStatuses.forEach { status ->
+                        put(
+                            JSONObject().put(
+                                "readStatus",
+                                JSONObject().put("operator", "is").put("value", status)
+                            )
+                        )
+                    }
+                }
+                put("condition", JSONObject().put("anyOf", conditions))
+            }
+        }.toString()
+
+        return try {
+            parseBookPage(postJson("/api/v1/books/list?page=$page&size=$size", payload))
+        } catch (e: KomgaHttpException) {
+            if (e.code != 404 && e.code != 405) throw e
+            val q = StringBuilder("/api/v1/books?page=$page&size=$size")
+            if (keyword.isNotEmpty()) q.append("&search=").append(URLEncoder.encode(keyword, "UTF-8"))
+            validStatuses.forEach { status ->
+                q.append("&read_status=").append(URLEncoder.encode(status, "UTF-8"))
+            }
+            parseBookPage(getJson(q.toString()))
+        }
     }
 
     suspend fun deleteReadProgress(bookId: String) = withContext(Dispatchers.IO) {

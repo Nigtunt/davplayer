@@ -57,6 +57,7 @@ class ReaderActivity : ComponentActivity() {
         const val EXTRA_TITLE = "title"
         const val EXTRA_SERIES = "seriesTitle"
         const val EXTRA_PAGE = "page"
+        const val EXTRA_MODE = "readMode"
     }
 
     private fun closeReader() {
@@ -88,6 +89,9 @@ class ReaderActivity : ComponentActivity() {
         val title = intent.getStringExtra(EXTRA_TITLE) ?: ""
         val seriesTitle = intent.getStringExtra(EXTRA_SERIES) ?: ""
         val startPage = intent.getIntExtra(EXTRA_PAGE, 0)
+        val initialMode = intent.getStringExtra(EXTRA_MODE)
+            ?.let { runCatching { ReadMode.valueOf(it) }.getOrNull() }
+            ?: ReadMode.LTR
 
         val settings = Settings(this)
         if (settings.komgaUrl.isBlank()) { finish(); return }
@@ -102,19 +106,39 @@ class ReaderActivity : ComponentActivity() {
                     title = title,
                     seriesTitle = seriesTitle,
                     startPage = startPage,
-                    onBack = { closeReader() }
+                    initialMode = initialMode,
+                    onBack = { closeReader() },
+                    onOpenBook = { next, currentMode ->
+                        startReader(
+                            this@ReaderActivity,
+                            bookId = next.id,
+                            title = next.title,
+                            page = if (next.readCompleted) 0 else next.readPage,
+                            seriesTitle = seriesTitle.ifBlank { next.seriesTitle },
+                            mode = currentMode
+                        )
+                        finish()
+                    }
                 )
             }
         }
     }
 }
 
-fun startReader(ctx: Context, bookId: String, title: String, page: Int = 0, seriesTitle: String = "") {
+fun startReader(
+    ctx: Context,
+    bookId: String,
+    title: String,
+    page: Int = 0,
+    seriesTitle: String = "",
+    mode: ReadMode = ReadMode.LTR
+) {
     ctx.startActivity(Intent(ctx, ReaderActivity::class.java).apply {
         putExtra(ReaderActivity.EXTRA_BOOK_ID, bookId)
         putExtra(ReaderActivity.EXTRA_TITLE, title)
         putExtra(ReaderActivity.EXTRA_SERIES, seriesTitle)
         putExtra(ReaderActivity.EXTRA_PAGE, page)
+        putExtra(ReaderActivity.EXTRA_MODE, mode.name)
     })
 }
 
@@ -129,17 +153,24 @@ fun ReaderScreen(
     title: String,
     seriesTitle: String,
     startPage: Int,
-    onBack: () -> Unit
+    initialMode: ReadMode = ReadMode.LTR,
+    onBack: () -> Unit,
+    onOpenBook: (KomgaBook, ReadMode) -> Unit = { _, _ -> }
 ) {
-    var pages by remember { mutableStateOf<List<KomgaPage>?>(null) }
+    var pages by remember(bookId) { mutableStateOf<List<KomgaPage>?>(null) }
     var serverPage by remember(bookId) { mutableStateOf(startPage) }
-    var error by remember { mutableStateOf<String?>(null) }
+    var nextBook by remember(bookId) { mutableStateOf<KomgaBook?>(null) }
+    var error by remember(bookId) { mutableStateOf<String?>(null) }
 
     LaunchedEffect(bookId) {
         try {
-            // 打开阅读器时以服务端 GET /books/{id} 的进度为准
-            serverPage = runCatching { client.book(bookId).readPage }.getOrDefault(startPage)
+            // 打开阅读器时以服务端 GET /books/{id} 的进度为准；已读完则从第 1 页重读
+            serverPage = runCatching {
+                val b = client.book(bookId)
+                if (b.readCompleted) 0 else b.readPage
+            }.getOrDefault(startPage)
             pages = client.bookPages(bookId)
+            nextBook = runCatching { client.nextBook(bookId) }.getOrNull()
         } catch (e: Exception) {
             error = e.message
         }
@@ -167,7 +198,10 @@ fun ReaderScreen(
                 seriesTitle = seriesTitle,
                 pages = pages!!,
                 startPage = serverPage,
-                onBack = onBack
+                initialMode = initialMode,
+                nextBook = nextBook,
+                onBack = onBack,
+                onOpenBook = onOpenBook
             )
         }
     }
@@ -181,7 +215,10 @@ private fun ReaderContent(
     seriesTitle: String,
     pages: List<KomgaPage>,
     startPage: Int,
-    onBack: () -> Unit
+    initialMode: ReadMode,
+    nextBook: KomgaBook?,
+    onBack: () -> Unit,
+    onOpenBook: (KomgaBook, ReadMode) -> Unit
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -189,15 +226,19 @@ private fun ReaderContent(
     val syncScope = remember { CoroutineScope(SupervisorJob() + Dispatchers.Main) }
 
     val pageCount = pages.size
-    var mode by remember { mutableStateOf(ReadMode.LTR) }
+    var mode by remember { mutableStateOf(initialMode) }
     val controlsVisible = remember { mutableStateOf(false) }
     val currentPage = remember { mutableStateOf((startPage - 1).coerceIn(0, pageCount - 1)) } // 0-based
     var sliderDrag by remember { mutableStateOf<Float?>(null) }
     var initialized by remember { mutableStateOf(false) }
+    var hasNavigated by remember { mutableStateOf(false) }
+    var markedCompleted by remember { mutableStateOf(false) }
     var lastWrittenPage by remember { mutableStateOf(startPage) }
+    var showNextBookDialog by remember { mutableStateOf(false) }
+    var switchingBook by remember { mutableStateOf(false) }
 
     val pagerState = rememberPagerState(initialPage = currentPage.value) { pageCount }
-    val listState = rememberLazyListState()
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = currentPage.value)
 
     // 模式切换时保持页码
     LaunchedEffect(mode) {
@@ -223,10 +264,12 @@ private fun ReaderContent(
     // 只同步 Komga 服务端；打开阅读器的初始页不写，避免旧本地状态覆盖服务端
     fun saveProgress(pageIndex: Int) {
         val page = pageIndex + 1
+        val completed = pageIndex >= pageCount - 1
         syncScope.launch {
             runCatching {
-                client.markReadProgress(bookId, page = page, completed = pageIndex >= pageCount - 1)
+                client.markReadProgress(bookId, page = page, completed = completed)
                 lastWrittenPage = page
+                markedCompleted = completed
             }
         }
     }
@@ -236,19 +279,37 @@ private fun ReaderContent(
             initialized = true
             return@LaunchedEffect
         }
+        hasNavigated = true
         delay(1200)
-        saveProgress(currentPage.value)
+        if (!switchingBook) {
+            saveProgress(currentPage.value)
+        }
     }
 
     DisposableEffect(Unit) {
         onDispose {
             val page = currentPage.value + 1
-            if (initialized && page != lastWrittenPage) {
+            if (hasNavigated && !switchingBook && page != lastWrittenPage) {
                 syncScope.launch {
                     runCatching { client.markReadProgress(bookId, page, page >= pageCount) }
                 }
             }
         }
+    }
+
+    fun openNextBook(target: KomgaBook) {
+        if (switchingBook) return
+        switchingBook = true
+        if (!markedCompleted) {
+            markedCompleted = true
+            lastWrittenPage = pageCount
+            syncScope.launch {
+                runCatching {
+                    client.markReadProgress(bookId, page = pageCount, completed = true)
+                }
+            }
+        }
+        onOpenBook(target, mode)
     }
 
     fun jumpTo(index: Int) {
@@ -275,11 +336,19 @@ private fun ReaderContent(
                         ) { controlsVisible.value = !controlsVisible.value }
                 ) {
                     items(pageCount, key = { it }) { i ->
+                        val page = pages[i]
+                        val pageModifier = if (page.width > 0 && page.height > 0) {
+                            Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(page.width.toFloat() / page.height.toFloat())
+                        } else {
+                            Modifier.fillMaxWidth()
+                        }
                         AsyncImage(
-                            model = SecureImage(client.pageUrl(bookId, pages[i].number)),
+                            model = SecureImage(client.pageUrl(bookId, page.number)),
                             contentDescription = "第 ${i + 1} 页",
                             contentScale = ContentScale.FillWidth,
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = pageModifier
                         )
                     }
                 }
@@ -300,30 +369,123 @@ private fun ReaderContent(
                             when (zone) {
                                 0 -> {
                                     val target = if (mode == ReadMode.RTL) pagerState.currentPage + 1 else pagerState.currentPage - 1
-                                    if (target in 0 until pageCount) scope.launch { pagerState.animateScrollToPage(target) }
-                                    else controlsVisible.value = !controlsVisible.value
+                                    when {
+                                        target in 0 until pageCount -> scope.launch { pagerState.animateScrollToPage(target) }
+                                        target >= pageCount && nextBook != null -> showNextBookDialog = true
+                                        else -> controlsVisible.value = !controlsVisible.value
+                                    }
                                 }
                                 2 -> {
                                     val target = if (mode == ReadMode.RTL) pagerState.currentPage - 1 else pagerState.currentPage + 1
-                                    if (target in 0 until pageCount) scope.launch { pagerState.animateScrollToPage(target) }
-                                    else controlsVisible.value = !controlsVisible.value
+                                    when {
+                                        target in 0 until pageCount -> scope.launch { pagerState.animateScrollToPage(target) }
+                                        target >= pageCount && nextBook != null -> showNextBookDialog = true
+                                        else -> controlsVisible.value = !controlsVisible.value
+                                    }
                                 }
                                 else -> controlsVisible.value = !controlsVisible.value
                             }
                         }
                     )
                 }
-                // 预取下一页
+                // 预取后 2 页
                 LaunchedEffect(currentPage.value) {
-                    val next = currentPage.value + 1
-                    if (next < pageCount) {
-                        imageLoader.enqueue(
-                            ImageRequest.Builder(ctx)
-                                .data(SecureImage(client.pageUrl(bookId, pages[next].number)))
-                                .build()
-                        )
+                    for (offset in 1..2) {
+                        val next = currentPage.value + offset
+                        if (next < pageCount) {
+                            imageLoader.enqueue(
+                                ImageRequest.Builder(ctx)
+                                    .data(SecureImage(client.pageUrl(bookId, pages[next].number)))
+                                    .build()
+                            )
+                        }
                     }
                 }
+            }
+
+            // -------- 最后一页：同系列下一本提示条 --------
+            val atEndOfBook by remember(mode, pageCount) {
+                derivedStateOf {
+                    if (mode == ReadMode.VERTICAL) {
+                        val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()
+                        !listState.canScrollForward &&
+                            lastVisible != null &&
+                            lastVisible.index == pageCount - 1 &&
+                            lastVisible.size > 0
+                    } else {
+                        currentPage.value >= pageCount - 1
+                    }
+                }
+            }
+            if (atEndOfBook && nextBook != null && !controlsVisible.value) {
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 28.dp)
+                        .fillMaxWidth()
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) { },
+                    color = Color(0xE61C1C1E),
+                    shape = RoundedCornerShape(16.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "已读完本话",
+                                color = Color.White.copy(alpha = 0.7f),
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                            Text(
+                                nextBook.title,
+                                color = Color.White,
+                                style = MaterialTheme.typography.bodyMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Button(
+                            enabled = !switchingBook,
+                            onClick = { openNextBook(nextBook) },
+                            colors = ButtonDefaults.buttonColors(containerColor = DavTheme.Accent)
+                        ) {
+                            Text(if (switchingBook) "切换中…" else "下一本", color = Color.White)
+                        }
+                    }
+                }
+            }
+
+            if (showNextBookDialog && nextBook != null) {
+                AlertDialog(
+                    onDismissRequest = { showNextBookDialog = false },
+                    title = { Text("已到最后一页") },
+                    text = { Text("是否继续阅读同系列的下一本？\n\n${nextBook.title}") },
+                    confirmButton = {
+                        Button(
+                            enabled = !switchingBook,
+                            onClick = {
+                                showNextBookDialog = false
+                                openNextBook(nextBook)
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = DavTheme.Accent)
+                        ) {
+                            Text(if (switchingBook) "切换中…" else "继续阅读", color = Color.White)
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(
+                            onClick = { showNextBookDialog = false }
+                        ) {
+                            Text("留在本页")
+                        }
+                    }
+                )
             }
 
             // -------- 滑动中的页数提示 --------
@@ -438,6 +600,7 @@ private fun PagerPage(
 ) {
     var scale by remember { mutableStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
+    val currentOnTapZone by rememberUpdatedState(onTapZone)
 
     Box(
         Modifier
@@ -475,7 +638,7 @@ private fun PagerPage(
                             p.x > size.width * 0.7f -> 2
                             else -> 1
                         }
-                        onTapZone(zone)
+                        currentOnTapZone(zone)
                     }
                 )
             }

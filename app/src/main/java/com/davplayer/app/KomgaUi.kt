@@ -9,6 +9,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyGridState
@@ -17,10 +18,13 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Folder
@@ -28,6 +32,7 @@ import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RemoveCircleOutline
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -40,6 +45,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -49,6 +55,9 @@ import coil.ImageLoader
 import coil.compose.AsyncImage
 import coil.compose.LocalImageLoader
 import coil.request.ImageRequest
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
 /** 生命周期 ON_RESUME 时执行（用于从阅读器返回后单独更新进度） */
@@ -159,6 +168,7 @@ class KomgaSeriesListState {
     var page = 0
     var isLast = false
     var searchQuery by mutableStateOf("")
+    var readStatusFilter by mutableStateOf<String?>(null) // null / UNREAD / IN_PROGRESS / READ
     var sort by mutableStateOf(
         KomgaSortState(
             KomgaSeriesSort.Updated.field,
@@ -170,8 +180,31 @@ class KomgaSeriesListState {
     val gridState = LazyGridState()
 }
 
+/** 全库搜索状态：提升到路由层，进入系列详情返回后不丢状态与滚动位置 */
+class KomgaGlobalSearchState {
+    var query by mutableStateOf("")
+    var submittedQuery by mutableStateOf("")
+    var submittedStatus by mutableStateOf<String?>(null)
+    var statusFilter by mutableStateOf<String?>(null) // null / UNREAD / IN_PROGRESS / READ
+    var tab by mutableStateOf(0) // 0=全部 1=系列 2=漫画
+    var seriesResults by mutableStateOf<List<KomgaSeries>>(emptyList())
+    var seriesTotal by mutableStateOf(0L)
+    var seriesPage by mutableStateOf(0)
+    var seriesIsLast by mutableStateOf(true)
+    var seriesError by mutableStateOf<String?>(null)
+    var bookResults by mutableStateOf<List<KomgaBook>>(emptyList())
+    var bookTotal by mutableStateOf(0L)
+    var bookPage by mutableStateOf(0)
+    var bookIsLast by mutableStateOf(true)
+    var bookError by mutableStateOf<String?>(null)
+    var searched by mutableStateOf(false)
+    var reqVersion = 0
+    val tabListStates = List(3) { LazyListState() }
+}
+
 sealed interface KomgaRoute {
     data object Home : KomgaRoute
+    data object Search : KomgaRoute
     data class SeriesList(val libraryId: String?, val title: String) : KomgaRoute
     data class SeriesDetail(val id: String, val title: String) : KomgaRoute
     data class ReadListDetail(val id: String, val title: String) : KomgaRoute
@@ -199,23 +232,30 @@ fun KomgaScreen(settings: Settings, dark: Boolean, onToggleTheme: () -> Unit) {
         // 提升到路由层的状态：路由切换不丢，返回时不重新请求
         val homeState = remember(client) { KomgaHomeState() }
         val seriesListStates = remember(client) { mutableMapOf<String, KomgaSeriesListState>() }
+        val searchState = remember(client) { KomgaGlobalSearchState() }
 
         Column(Modifier.fillMaxSize()) {
             val route = stack.last()
             KomgaTopBar(
                 title = when (val r = route) {
                     is KomgaRoute.Home -> "漫画书架"
+                    is KomgaRoute.Search -> "全库搜索"
                     is KomgaRoute.SeriesList -> r.title
                     is KomgaRoute.SeriesDetail -> r.title
                     is KomgaRoute.ReadListDetail -> r.title
                 },
                 canBack = stack.size > 1,
                 onBack = { stack.removeAt(stack.size - 1) },
+                showSearch = route is KomgaRoute.Home || route is KomgaRoute.SeriesList,
+                onSearch = { stack.add(KomgaRoute.Search) },
                 dark = dark,
                 onToggleTheme = onToggleTheme
             )
             when (val r = route) {
                 is KomgaRoute.Home -> KomgaHome(client, homeState) { stack.add(it) }
+                is KomgaRoute.Search -> KomgaGlobalSearch(client, searchState) { id, t ->
+                    stack.add(KomgaRoute.SeriesDetail(id, t))
+                }
                 is KomgaRoute.SeriesList -> {
                     val st = seriesListStates.getOrPut(r.libraryId ?: "all") { KomgaSeriesListState() }
                     KomgaSeriesList(client, r.libraryId, st) { id, t ->
@@ -237,6 +277,8 @@ private fun KomgaTopBar(
     title: String,
     canBack: Boolean,
     onBack: () -> Unit,
+    showSearch: Boolean,
+    onSearch: () -> Unit,
     dark: Boolean,
     onToggleTheme: () -> Unit
 ) {
@@ -256,6 +298,11 @@ private fun KomgaTopBar(
             }
         },
         actions = {
+            if (showSearch) {
+                IconButton(onClick = onSearch) {
+                    Icon(Icons.Filled.Search, "全库搜索")
+                }
+            }
             IconButton(onClick = onToggleTheme) {
                 Icon(
                     if (dark) Icons.Default.LightMode else Icons.Default.DarkMode,
@@ -266,6 +313,509 @@ private fun KomgaTopBar(
         },
         colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background)
     )
+}
+
+// ---------------- 全库搜索（系列 + 单本漫画） ----------------
+
+@Composable
+private fun KomgaGlobalSearch(
+    client: KomgaClient,
+    state: KomgaGlobalSearchState,
+    onOpenSeries: (String, String) -> Unit
+) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var loading by remember { mutableStateOf(false) }
+    var loadingMoreSeries by remember { mutableStateOf(false) }
+    var loadingMoreBooks by remember { mutableStateOf(false) }
+    var openedBookRef by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+    // 从阅读器返回时刷新已打开书籍（及同系列连读的后续书籍）阅读进度
+    OnResume {
+        val ref = openedBookRef ?: return@OnResume
+        openedBookRef = null
+        val (bookId, seriesId) = ref
+        val version = state.reqVersion
+        scope.launch {
+            val updatedById = if (seriesId.isNotBlank()) {
+                runCatching { client.seriesBooks(seriesId).associateBy { it.id } }
+                    .onFailure { if (it is CancellationException) throw it }
+                    .getOrNull()
+            } else {
+                null
+            }
+            val map = updatedById ?: runCatching {
+                val b = client.book(bookId)
+                mapOf(b.id to b)
+            }.onFailure { if (it is CancellationException) throw it }
+                .getOrNull() ?: return@launch
+            if (version != state.reqVersion) return@launch
+            state.bookResults = state.bookResults.map { old -> map[old.id] ?: old }
+        }
+    }
+
+    fun executeSearch(q: String = state.query.trim(), status: String? = state.statusFilter) {
+        if (q.isBlank() && status == null) {
+            state.reqVersion++
+            loading = false
+            loadingMoreSeries = false
+            loadingMoreBooks = false
+            state.submittedQuery = ""
+            state.submittedStatus = null
+            state.seriesResults = emptyList()
+            state.seriesTotal = 0L
+            state.seriesPage = 0
+            state.seriesIsLast = true
+            state.seriesError = null
+            state.bookResults = emptyList()
+            state.bookTotal = 0L
+            state.bookPage = 0
+            state.bookIsLast = true
+            state.bookError = null
+            state.searched = false
+            return
+        }
+        val version = ++state.reqVersion
+        loading = true
+        loadingMoreSeries = false
+        loadingMoreBooks = false
+        scope.launch {
+            try {
+                val readStatus = status?.let { listOf(it) }
+                val (sResult, bResult) = coroutineScope {
+                    val sDeferred = async {
+                        runCatching {
+                            client.series(
+                                page = 0,
+                                size = 20,
+                                search = q.ifBlank { null },
+                                readStatus = readStatus
+                            )
+                        }.onFailure { if (it is CancellationException) throw it }
+                    }
+                    val bDeferred = async {
+                        runCatching {
+                            client.searchBooks(
+                                search = q,
+                                page = 0,
+                                size = 30,
+                                readStatus = readStatus
+                            )
+                        }.onFailure { if (it is CancellationException) throw it }
+                    }
+                    sDeferred.await() to bDeferred.await()
+                }
+                if (version != state.reqVersion) return@launch
+                state.submittedQuery = q
+                state.submittedStatus = status
+                state.searched = true
+                sResult.onSuccess { r ->
+                    state.seriesResults = r.items.distinctBy { it.id }
+                    state.seriesTotal = r.totalElements
+                    state.seriesPage = 1
+                    state.seriesIsLast = r.isLast
+                    state.seriesError = null
+                }.onFailure { e ->
+                    state.seriesResults = emptyList()
+                    state.seriesTotal = 0L
+                    state.seriesPage = 0
+                    state.seriesIsLast = true
+                    state.seriesError = e.message ?: "系列搜索失败"
+                }
+                bResult.onSuccess { r ->
+                    state.bookResults = r.items.distinctBy { it.id }
+                    state.bookTotal = r.totalElements
+                    state.bookPage = 1
+                    state.bookIsLast = r.isLast
+                    state.bookError = null
+                }.onFailure { e ->
+                    state.bookResults = emptyList()
+                    state.bookTotal = 0L
+                    state.bookPage = 0
+                    state.bookIsLast = true
+                    state.bookError = e.message ?: "漫画搜索失败"
+                }
+                state.tabListStates.forEach { it.scrollToItem(0) }
+            } finally {
+                if (version == state.reqVersion) loading = false
+            }
+        }
+    }
+
+    fun loadMoreSeries() {
+        if (loading || loadingMoreSeries || state.seriesIsLast) return
+        val version = state.reqVersion
+        val nextPage = state.seriesPage
+        val q = state.submittedQuery
+        val readStatus = state.submittedStatus?.let { listOf(it) }
+        loadingMoreSeries = true
+        scope.launch {
+            try {
+                val r = client.series(
+                    page = nextPage,
+                    size = 20,
+                    search = q.ifBlank { null },
+                    readStatus = readStatus
+                )
+                if (version != state.reqVersion) return@launch
+                state.seriesResults = (state.seriesResults + r.items).distinctBy { it.id }
+                state.seriesTotal = r.totalElements
+                state.seriesPage = nextPage + 1
+                state.seriesIsLast = r.isLast
+                state.seriesError = null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (version == state.reqVersion) state.seriesError = e.message ?: "加载更多系列失败"
+            } finally {
+                if (version == state.reqVersion) loadingMoreSeries = false
+            }
+        }
+    }
+
+    fun loadMoreBooks() {
+        if (loading || loadingMoreBooks || state.bookIsLast) return
+        val version = state.reqVersion
+        val nextPage = state.bookPage
+        val q = state.submittedQuery
+        val readStatus = state.submittedStatus?.let { listOf(it) }
+        loadingMoreBooks = true
+        scope.launch {
+            try {
+                val r = client.searchBooks(
+                    search = q,
+                    page = nextPage,
+                    size = 30,
+                    readStatus = readStatus
+                )
+                if (version != state.reqVersion) return@launch
+                state.bookResults = (state.bookResults + r.items).distinctBy { it.id }
+                state.bookTotal = r.totalElements
+                state.bookPage = nextPage + 1
+                state.bookIsLast = r.isLast
+                state.bookError = null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (version == state.reqVersion) state.bookError = e.message ?: "加载更多漫画失败"
+            } finally {
+                if (version == state.reqVersion) loadingMoreBooks = false
+            }
+        }
+    }
+
+    Column(Modifier.fillMaxSize()) {
+        OutlinedTextField(
+            value = state.query,
+            onValueChange = { state.query = it },
+            placeholder = { Text("搜索系列或单本漫画…") },
+            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = { executeSearch() }),
+            shape = RoundedCornerShape(24.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            trailingIcon = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (state.query.isNotEmpty()) {
+                        IconButton(onClick = {
+                            state.query = ""
+                            executeSearch(q = "", status = state.statusFilter)
+                        }) {
+                            Icon(Icons.Filled.Close, contentDescription = "清空")
+                        }
+                    }
+                    TextButton(onClick = { executeSearch() }) { Text("搜索") }
+                }
+            }
+        )
+
+        val statusOptions = listOf(
+            null to "全部",
+            "UNREAD" to "未读",
+            "IN_PROGRESS" to "在读",
+            "READ" to "已读"
+        )
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            statusOptions.forEach { (value, label) ->
+                FilterChip(
+                    selected = state.statusFilter == value,
+                    onClick = {
+                        if (state.statusFilter != value) {
+                            state.statusFilter = value
+                            executeSearch(status = value)
+                        }
+                    },
+                    label = { Text(label, fontSize = 13.sp) }
+                )
+            }
+        }
+
+        val bothFailed = state.seriesError != null && state.bookError != null &&
+            state.seriesResults.isEmpty() && state.bookResults.isEmpty()
+
+        if (state.searched && !loading && !bothFailed) {
+            val seriesCount = if (state.seriesError == null || state.seriesResults.isNotEmpty()) state.seriesTotal else 0L
+            val bookCount = if (state.bookError == null || state.bookResults.isNotEmpty()) state.bookTotal else 0L
+            val scopeTabs = listOf(
+                "全部 (${seriesCount + bookCount})",
+                "系列 ($seriesCount)",
+                "漫画 ($bookCount)"
+            )
+            TabRow(selectedTabIndex = state.tab, modifier = Modifier.fillMaxWidth()) {
+                scopeTabs.forEachIndexed { idx, label ->
+                    Tab(
+                        selected = state.tab == idx,
+                        onClick = { state.tab = idx },
+                        text = { Text(label, fontSize = 13.sp, maxLines = 1) }
+                    )
+                }
+            }
+        }
+
+        val isEmptyForTab = when (state.tab) {
+            1 -> state.seriesResults.isEmpty() && state.seriesError == null
+            2 -> state.bookResults.isEmpty() && state.bookError == null
+            else -> state.seriesResults.isEmpty() && state.bookResults.isEmpty() &&
+                state.seriesError == null && state.bookError == null
+        }
+
+        when {
+            loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator()
+            }
+            bothFailed -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        "搜索失败：${state.seriesError ?: state.bookError}",
+                        color = MaterialTheme.colorScheme.error
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Button(onClick = { executeSearch(q = state.submittedQuery, status = state.submittedStatus) }) { Text("重试") }
+                }
+            }
+            !state.searched -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text("输入关键词搜索全库系列或单本漫画", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            isEmptyForTab -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text("未找到匹配内容", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            else -> LazyColumn(
+                state = state.tabListStates[state.tab.coerceIn(0, 2)],
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                if ((state.tab == 0 || state.tab == 1) && (state.seriesResults.isNotEmpty() || state.seriesError != null)) {
+                    if (state.tab == 0) {
+                        item(key = "header-series") {
+                            Text(
+                                if (state.seriesError != null && state.seriesResults.isEmpty()) "系列" else "系列 (${state.seriesTotal})",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                            )
+                        }
+                    }
+                    items(state.seriesResults, key = { "s_${it.id}" }) { s ->
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { onOpenSeries(s.id, s.title) }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                Modifier
+                                    .width(56.dp)
+                                    .aspectRatio(2f / 3f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                            ) {
+                                AsyncImage(
+                                    model = SecureImage(client.seriesThumbUrl(s.id)),
+                                    contentDescription = s.title,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    s.title,
+                                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    "共 ${s.booksCount} 本 · 已读 ${s.booksReadCount} 本",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Icon(
+                                Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    if (state.seriesError != null) {
+                        item(key = "error-series") {
+                            Row(
+                                Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    "系列加载失败：${state.seriesError}",
+                                    color = MaterialTheme.colorScheme.error,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(onClick = {
+                                    if (state.seriesResults.isEmpty()) executeSearch(q = state.submittedQuery, status = state.submittedStatus)
+                                    else loadMoreSeries()
+                                }) { Text("重试") }
+                            }
+                        }
+                    } else if (!state.seriesIsLast) {
+                        item(key = "more-series") {
+                            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                if (loadingMoreSeries) {
+                                    CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+                                } else {
+                                    TextButton(onClick = { loadMoreSeries() }) {
+                                        Text("加载更多系列（${state.seriesResults.size}/${state.seriesTotal}）")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if ((state.tab == 0 || state.tab == 2) && (state.bookResults.isNotEmpty() || state.bookError != null)) {
+                    if (state.tab == 0) {
+                        item(key = "header-books") {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                if (state.bookError != null && state.bookResults.isEmpty()) "单本漫画" else "单本漫画 (${state.bookTotal})",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                            )
+                        }
+                    }
+                    items(state.bookResults, key = { "b_${it.id}" }) { b ->
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    openedBookRef = b.id to b.seriesId
+                                    startReader(
+                                        ctx,
+                                        bookId = b.id,
+                                        title = b.title,
+                                        page = if (b.readCompleted) 0 else b.readPage,
+                                        seriesTitle = b.seriesTitle
+                                    )
+                                }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                Modifier
+                                    .width(56.dp)
+                                    .aspectRatio(2f / 3f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                            ) {
+                                AsyncImage(
+                                    model = SecureImage(client.bookThumbUrl(b.id)),
+                                    contentDescription = b.title,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    b.title,
+                                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    buildString {
+                                        if (b.seriesTitle.isNotBlank()) append(b.seriesTitle).append(" · ")
+                                        append(
+                                            when {
+                                                b.readCompleted -> "已读"
+                                                b.inProgress -> "${b.readPage}/${b.pagesCount} 页"
+                                                else -> "${b.pagesCount} 页"
+                                            }
+                                        )
+                                    },
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (b.readCompleted) {
+                                Icon(
+                                    Icons.Filled.CheckCircle,
+                                    contentDescription = "已读",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                    if (state.bookError != null) {
+                        item(key = "error-books") {
+                            Row(
+                                Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    "漫画加载失败：${state.bookError}",
+                                    color = MaterialTheme.colorScheme.error,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(onClick = {
+                                    if (state.bookResults.isEmpty()) executeSearch(q = state.submittedQuery, status = state.submittedStatus)
+                                    else loadMoreBooks()
+                                }) { Text("重试") }
+                            }
+                        }
+                    } else if (!state.bookIsLast) {
+                        item(key = "more-books") {
+                            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                if (loadingMoreBooks) {
+                                    CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+                                } else {
+                                    TextButton(onClick = { loadMoreBooks() }) {
+                                        Text("加载更多漫画（${state.bookResults.size}/${state.bookTotal}）")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 // ---------------- 首页（书架） ----------------
@@ -739,7 +1289,9 @@ private fun KomgaSeriesList(
     state: KomgaSeriesListState,
     onOpenSeries: (String, String) -> Unit
 ) {
-    var loading by remember { mutableStateOf(false) }
+    var loading by remember { mutableStateOf(!state.loaded) }
+    var resetting by remember { mutableStateOf(false) }
+    var lastLoadWasReset by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
     var search by remember { mutableStateOf(state.searchQuery) }
     var loadVersion by remember { mutableStateOf(0) }
@@ -750,24 +1302,36 @@ private fun KomgaSeriesList(
         // 排序/搜索触发的 reset 不能被上一页的 loading 挡住
         if (loading && !reset) return
         val version = ++loadVersion
+        lastLoadWasReset = reset
+        loading = true
+        resetting = reset
+        error = null
         scope.launch {
-            loading = true
             try {
                 val p = if (reset) 0 else state.page
                 val r = client.series(
                     page = p,
                     libraryId = libraryId,
                     search = state.searchQuery.ifBlank { null },
-                    sort = state.sort.query
+                    sort = state.sort.query,
+                    readStatus = state.readStatusFilter?.let { listOf(it) }
                 )
                 if (version != loadVersion) return@launch
-                state.items = if (reset) r.items else state.items + r.items
+                state.items = if (reset) r.items.distinctBy { it.id } else (state.items + r.items).distinctBy { it.id }
                 state.isLast = r.isLast
                 state.page = p + 1
+                state.loaded = true
+                error = null
+                if (reset) gridState.scrollToItem(0)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 if (version == loadVersion) error = e.message
             } finally {
-                if (version == loadVersion) loading = false
+                if (version == loadVersion) {
+                    loading = false
+                    resetting = false
+                }
             }
         }
     }
@@ -775,7 +1339,6 @@ private fun KomgaSeriesList(
     // 仅首次进入加载；从详情返回直接用已有数据和滚动位置
     LaunchedEffect(Unit) {
         if (!state.loaded) {
-            state.loaded = true
             load(reset = true)
         }
     }
@@ -802,10 +1365,31 @@ private fun KomgaSeriesList(
                 onValueChange = { search = it },
                 placeholder = { Text("搜索系列…") },
                 singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = {
+                    state.searchQuery = search.trim()
+                    load(reset = true)
+                }),
                 shape = RoundedCornerShape(24.dp),
                 modifier = Modifier.weight(1f),
                 trailingIcon = {
-                    TextButton(onClick = { state.searchQuery = search; load(reset = true) }) { Text("搜索") }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (search.isNotEmpty()) {
+                            IconButton(onClick = {
+                                search = ""
+                                state.searchQuery = ""
+                                load(reset = true)
+                            }) {
+                                Icon(Icons.Filled.Close, contentDescription = "清空")
+                            }
+                        }
+                        IconButton(onClick = {
+                            state.searchQuery = search.trim()
+                            load(reset = true)
+                        }) {
+                            Icon(Icons.Filled.Search, contentDescription = "搜索")
+                        }
+                    }
                 }
             )
             Spacer(Modifier.width(8.dp))
@@ -822,8 +1406,36 @@ private fun KomgaSeriesList(
                     KomgaSortState(option.field, option.label, option.defaultAscending)
                 }
                 AppLog.log("Komga", "series sort selected: ${state.sort.query}")
-                state.page = 0
                 load(reset = true)
+            }
+        }
+
+        // 阅读状态筛选胶囊
+        val statusOptions = listOf(
+            null to "全部",
+            "UNREAD" to "未读",
+            "IN_PROGRESS" to "在读",
+            "READ" to "已读"
+        )
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            statusOptions.forEach { (value, label) ->
+                FilterChip(
+                    selected = state.readStatusFilter == value,
+                    onClick = {
+                        if (state.readStatusFilter != value) {
+                            state.readStatusFilter = value
+                            load(reset = true)
+                        }
+                    },
+                    label = { Text(label, fontSize = 13.sp) }
+                )
             }
         }
 
@@ -837,22 +1449,57 @@ private fun KomgaSeriesList(
                     Button(onClick = { load(reset = true) }) { Text("重试") }
                 }
             }
-        } else {
-            LazyVerticalGrid(
-                columns = GridCells.Adaptive(minSize = 110.dp),
-                state = gridState,
-                contentPadding = PaddingValues(16.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-                modifier = Modifier.fillMaxSize()
-            ) {
-                items(state.items, key = { it.id }) { s ->
-                    SeriesGridCard(client, s, onOpenSeries)
+        } else if (state.items.isEmpty() && state.loaded) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("未找到匹配的系列", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (state.searchQuery.isNotBlank() || state.readStatusFilter != null) {
+                        Spacer(Modifier.height(12.dp))
+                        TextButton(onClick = {
+                            search = ""
+                            state.searchQuery = ""
+                            state.readStatusFilter = null
+                            load(reset = true)
+                        }) { Text("重置筛选") }
+                    }
                 }
-                if (!state.isLast) {
-                    item {
-                        Box(Modifier.padding(16.dp), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+            }
+        } else {
+            Column(Modifier.fillMaxSize()) {
+                if (resetting) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
+                if (error != null) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            "加载失败：$error",
+                            color = MaterialTheme.colorScheme.error,
+                            fontSize = 12.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = { load(reset = lastLoadWasReset) }) { Text("重试") }
+                    }
+                }
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(minSize = 110.dp),
+                    state = gridState,
+                    contentPadding = PaddingValues(16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                    modifier = Modifier.weight(1f).fillMaxWidth()
+                ) {
+                    items(state.items, key = { it.id }) { s ->
+                        SeriesGridCard(client, s, onOpenSeries)
+                    }
+                    if (!state.isLast) {
+                        item {
+                            Box(Modifier.padding(16.dp), contentAlignment = Alignment.Center) {
+                                CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+                            }
                         }
                     }
                 }
