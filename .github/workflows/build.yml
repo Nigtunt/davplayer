@@ -1,9 +1,19 @@
 name: build-apk
 
 on:
+  # 合并 PR 到 main 后触发；仅改文档、iOS 或 ios.yml 时跳过
   push:
     branches: [ main ]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'ios/**'
+      - '.github/workflows/ios.yml'
   workflow_dispatch:
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
