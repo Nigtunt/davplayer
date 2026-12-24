@@ -189,6 +189,43 @@ class KomgaClient(baseUrl: String, email: String, pass: String) {
         return items.sortedByDescending { it.progressTimestamp }
     }
 
+    /** 全库单本漫画搜索：优先 POST /api/v1/books/list (fullTextSearch)，兼容旧版 GET /api/v1/books */
+    suspend fun searchBooks(
+        search: String,
+        page: Int = 0,
+        size: Int = 30,
+        readStatus: List<String>? = null
+    ): PagedResult<KomgaBook> {
+        val keyword = search.trim()
+        val payload = JSONObject().apply {
+            if (keyword.isNotEmpty()) put("fullTextSearch", keyword)
+            if (!readStatus.isNullOrEmpty()) {
+                val conditions = JSONArray().apply {
+                    readStatus.forEach { status ->
+                        put(
+                            JSONObject().put(
+                                "readStatus",
+                                JSONObject().put("operator", "is").put("value", status)
+                            )
+                        )
+                    }
+                }
+                put("condition", JSONObject().put("anyOf", conditions))
+            }
+        }.toString()
+
+        return try {
+            parseBookPage(postJson("/api/v1/books/list?page=$page&size=$size", payload))
+        } catch (_: IOException) {
+            val q = StringBuilder("/api/v1/books?page=$page&size=$size")
+            if (keyword.isNotEmpty()) q.append("&search=").append(URLEncoder.encode(keyword, "UTF-8"))
+            readStatus?.forEach { status ->
+                if (status.isNotBlank()) q.append("&read_status=").append(URLEncoder.encode(status, "UTF-8"))
+            }
+            parseBookPage(getJson(q.toString()))
+        }
+    }
+
     suspend fun deleteReadProgress(bookId: String) = withContext(Dispatchers.IO) {
         http.newCall(
             Request.Builder().url("$base/api/v1/books/$bookId/read-progress").delete().build()

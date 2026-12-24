@@ -54,6 +54,8 @@ import coil.ImageLoader
 import coil.compose.AsyncImage
 import coil.compose.LocalImageLoader
 import coil.request.ImageRequest
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
 /** 生命周期 ON_RESUME 时执行（用于从阅读器返回后单独更新进度） */
@@ -178,6 +180,7 @@ class KomgaSeriesListState {
 
 sealed interface KomgaRoute {
     data object Home : KomgaRoute
+    data object Search : KomgaRoute
     data class SeriesList(val libraryId: String?, val title: String) : KomgaRoute
     data class SeriesDetail(val id: String, val title: String) : KomgaRoute
     data class ReadListDetail(val id: String, val title: String) : KomgaRoute
@@ -211,17 +214,23 @@ fun KomgaScreen(settings: Settings, dark: Boolean, onToggleTheme: () -> Unit) {
             KomgaTopBar(
                 title = when (val r = route) {
                     is KomgaRoute.Home -> "漫画书架"
+                    is KomgaRoute.Search -> "全库搜索"
                     is KomgaRoute.SeriesList -> r.title
                     is KomgaRoute.SeriesDetail -> r.title
                     is KomgaRoute.ReadListDetail -> r.title
                 },
                 canBack = stack.size > 1,
                 onBack = { stack.removeAt(stack.size - 1) },
+                showSearch = route !is KomgaRoute.Search,
+                onSearch = { stack.add(KomgaRoute.Search) },
                 dark = dark,
                 onToggleTheme = onToggleTheme
             )
             when (val r = route) {
                 is KomgaRoute.Home -> KomgaHome(client, homeState) { stack.add(it) }
+                is KomgaRoute.Search -> KomgaGlobalSearch(client) { id, t ->
+                    stack.add(KomgaRoute.SeriesDetail(id, t))
+                }
                 is KomgaRoute.SeriesList -> {
                     val st = seriesListStates.getOrPut(r.libraryId ?: "all") { KomgaSeriesListState() }
                     KomgaSeriesList(client, r.libraryId, st) { id, t ->
@@ -243,6 +252,8 @@ private fun KomgaTopBar(
     title: String,
     canBack: Boolean,
     onBack: () -> Unit,
+    showSearch: Boolean,
+    onSearch: () -> Unit,
     dark: Boolean,
     onToggleTheme: () -> Unit
 ) {
@@ -262,6 +273,11 @@ private fun KomgaTopBar(
             }
         },
         actions = {
+            if (showSearch) {
+                IconButton(onClick = onSearch) {
+                    Icon(Icons.Filled.Search, "全库搜索")
+                }
+            }
             IconButton(onClick = onToggleTheme) {
                 Icon(
                     if (dark) Icons.Default.LightMode else Icons.Default.DarkMode,
@@ -272,6 +288,307 @@ private fun KomgaTopBar(
         },
         colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background)
     )
+}
+
+// ---------------- 全库搜索（系列 + 单本漫画） ----------------
+
+@Composable
+private fun KomgaGlobalSearch(
+    client: KomgaClient,
+    onOpenSeries: (String, String) -> Unit
+) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var query by remember { mutableStateOf("") }
+    var submittedQuery by remember { mutableStateOf("") }
+    var statusFilter by remember { mutableStateOf<String?>(null) } // null / UNREAD / IN_PROGRESS / READ
+    var tab by remember { mutableStateOf(0) } // 0=全部 1=系列 2=漫画
+    var seriesResults by remember { mutableStateOf<List<KomgaSeries>>(emptyList()) }
+    var bookResults by remember { mutableStateOf<List<KomgaBook>>(emptyList()) }
+    var loading by remember { mutableStateOf(false) }
+    var searched by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var reqVersion by remember { mutableStateOf(0) }
+
+    fun executeSearch(q: String = query.trim(), status: String? = statusFilter) {
+        if (q.isBlank() && status == null) {
+            seriesResults = emptyList()
+            bookResults = emptyList()
+            searched = false
+            error = null
+            return
+        }
+        val version = ++reqVersion
+        submittedQuery = q
+        scope.launch {
+            loading = true
+            error = null
+            searched = true
+            try {
+                val readStatus = status?.let { listOf(it) }
+                val (seriesRes, booksRes) = coroutineScope {
+                    val sDeferred = async {
+                        client.series(
+                            page = 0,
+                            size = 20,
+                            search = q.ifBlank { null },
+                            readStatus = readStatus
+                        ).items
+                    }
+                    val bDeferred = async {
+                        client.searchBooks(
+                            search = q,
+                            page = 0,
+                            size = 30,
+                            readStatus = readStatus
+                        ).items
+                    }
+                    sDeferred.await() to bDeferred.await()
+                }
+                if (version != reqVersion) return@launch
+                seriesResults = seriesRes
+                bookResults = booksRes
+            } catch (e: Exception) {
+                if (version == reqVersion) error = e.message
+            } finally {
+                if (version == reqVersion) loading = false
+            }
+        }
+    }
+
+    Column(Modifier.fillMaxSize()) {
+        OutlinedTextField(
+            value = query,
+            onValueChange = { query = it },
+            placeholder = { Text("搜索系列或单本漫画…") },
+            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = { executeSearch() }),
+            shape = RoundedCornerShape(24.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            trailingIcon = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (query.isNotEmpty()) {
+                        IconButton(onClick = {
+                            query = ""
+                            executeSearch(q = "")
+                        }) {
+                            Icon(Icons.Filled.Close, contentDescription = "清空")
+                        }
+                    }
+                    TextButton(onClick = { executeSearch() }) { Text("搜索") }
+                }
+            }
+        )
+
+        val statusOptions = listOf(
+            null to "全部",
+            "UNREAD" to "未读",
+            "IN_PROGRESS" to "在读",
+            "READ" to "已读"
+        )
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            statusOptions.forEach { (value, label) ->
+                FilterChip(
+                    selected = statusFilter == value,
+                    onClick = {
+                        if (statusFilter != value) {
+                            statusFilter = value
+                            executeSearch(status = value)
+                        }
+                    },
+                    label = { Text(label, fontSize = 13.sp) }
+                )
+            }
+        }
+
+        if (searched && !loading && error == null) {
+            val scopeTabs = listOf(
+                "全部 (${seriesResults.size + bookResults.size})",
+                "系列 (${seriesResults.size})",
+                "漫画 (${bookResults.size})"
+            )
+            TabRow(selectedTabIndex = tab, modifier = Modifier.fillMaxWidth()) {
+                scopeTabs.forEachIndexed { idx, label ->
+                    Tab(
+                        selected = tab == idx,
+                        onClick = { tab = idx },
+                        text = { Text(label, fontSize = 13.sp, maxLines = 1) }
+                    )
+                }
+            }
+        }
+
+        when {
+            loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator()
+            }
+            error != null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("搜索失败：$error", color = MaterialTheme.colorScheme.error)
+                    Spacer(Modifier.height(12.dp))
+                    Button(onClick = { executeSearch(q = submittedQuery) }) { Text("重试") }
+                }
+            }
+            !searched -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text("输入关键词搜索全库系列或单本漫画", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            (tab == 0 && seriesResults.isEmpty() && bookResults.isEmpty()) ||
+                (tab == 1 && seriesResults.isEmpty()) ||
+                (tab == 2 && bookResults.isEmpty()) -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Text("未找到匹配内容", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            else -> LazyColumn(
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                if ((tab == 0 || tab == 1) && seriesResults.isNotEmpty()) {
+                    if (tab == 0) {
+                        item(key = "header-series") {
+                            Text(
+                                "系列",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                            )
+                        }
+                    }
+                    items(seriesResults, key = { "s_${it.id}" }) { s ->
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { onOpenSeries(s.id, s.title) }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                Modifier
+                                    .width(56.dp)
+                                    .aspectRatio(2f / 3f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                            ) {
+                                AsyncImage(
+                                    model = SecureImage(client.seriesThumbUrl(s.id)),
+                                    contentDescription = s.title,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    s.title,
+                                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    "共 ${s.booksCount} 本 · 已读 ${s.booksReadCount} 本",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Icon(
+                                Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                if ((tab == 0 || tab == 2) && bookResults.isNotEmpty()) {
+                    if (tab == 0) {
+                        item(key = "header-books") {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "单本漫画",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                            )
+                        }
+                    }
+                    items(bookResults, key = { "b_${it.id}" }) { b ->
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    startReader(
+                                        ctx,
+                                        bookId = b.id,
+                                        title = b.title,
+                                        page = if (b.readCompleted) 0 else b.readPage,
+                                        seriesTitle = b.seriesTitle
+                                    )
+                                }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                Modifier
+                                    .width(56.dp)
+                                    .aspectRatio(2f / 3f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                            ) {
+                                AsyncImage(
+                                    model = SecureImage(client.bookThumbUrl(b.id)),
+                                    contentDescription = b.title,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    b.title,
+                                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    buildString {
+                                        if (b.seriesTitle.isNotBlank()) append(b.seriesTitle).append(" · ")
+                                        append(
+                                            when {
+                                                b.readCompleted -> "已读"
+                                                b.inProgress -> "${b.readPage}/${b.pagesCount} 页"
+                                                else -> "${b.pagesCount} 页"
+                                            }
+                                        )
+                                    },
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (b.readCompleted) {
+                                Icon(
+                                    Icons.Filled.CheckCircle,
+                                    contentDescription = "已读",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 // ---------------- 首页（书架） ----------------
