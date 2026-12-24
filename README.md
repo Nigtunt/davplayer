@@ -2,7 +2,7 @@
 
 **WebDAV 视频播放器 + Komga 漫画阅读器**（Android & iOS），可配合 OpenList / Alist 等 WebDAV 服务与 [Komga](https://komga.org/) 漫画服务器使用。
 
-当前 Android 版本：**v3.3.4（versionCode 18）** · [下载 APK](https://github.com/Nigtunt/davplayer/releases/latest)
+当前 Android 版本：**v3.4.0（versionCode 19）** · [下载 APK](https://github.com/Nigtunt/davplayer/releases/latest)
 
 ---
 
@@ -15,6 +15,7 @@
 - **视频详情与历史**：支持视频详情页与元数据展示；自动记录播放进度，历史页支持续播、跳转目录与删除
 - **封面抽帧**：播放后自动从渲染画面截取封面并缓存（iOS 端播放中每 5 秒按当前进度刷新）
 - **进度展示**：浏览列表与历史记录均显示缩略图 + 底部渐变进度条
+- **跨端进度同步**：支持通过 WebDAV 在 Android / iOS 之间同步视频播放历史与进度（LWW 合并 + 墓碑删除）
 
 ### 🎬 播放器
 

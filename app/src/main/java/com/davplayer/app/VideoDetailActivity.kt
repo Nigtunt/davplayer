@@ -137,6 +137,7 @@ class VideoDetailActivity : ComponentActivity() {
     private var videoUrl = ""
     private var videoHref = ""
     private var videoTitle = ""
+    private var playbackStarted = false
     private var lastCoverCaptureAt = 0L
     private var switchingPlayer = false
     private var currentSpeed = 1f
@@ -329,6 +330,10 @@ class VideoDetailActivity : ComponentActivity() {
                             if (playbackState == Player.STATE_READY) {
                                 this@VideoDetailActivity.saveHistory()
                             }
+                        }
+
+                        override fun onIsPlayingChanged(isPlaying: Boolean) {
+                            if (isPlaying) playbackStarted = true
                         }
 
                         override fun onPlayerError(error: PlaybackException) {
@@ -689,6 +694,8 @@ class VideoDetailActivity : ComponentActivity() {
     private fun saveHistory() {
         val exo = player ?: return
         if (videoHref.isBlank()) return
+        // 仅打开页面/停在起点未真正播放时，不刷新历史时间戳，避免旧进度在 LWW 合并里覆盖其他设备的新进度
+        if (!playbackStarted) return
         val previous = historyStore.get(videoHref)
         val duration = exo.duration.coerceAtLeast(previous?.durationMs ?: 0L).coerceAtLeast(1L)
         var position = exo.currentPosition.coerceAtLeast(0)
@@ -702,6 +709,7 @@ class VideoDetailActivity : ComponentActivity() {
                 updatedAt = System.currentTimeMillis()
             )
         )
+        VideoSyncManager.syncInBackground(this, immediate = true)
     }
 
     override fun onPause() {

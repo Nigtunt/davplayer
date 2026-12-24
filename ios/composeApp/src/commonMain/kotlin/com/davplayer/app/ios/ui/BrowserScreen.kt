@@ -242,15 +242,17 @@ fun BrowserScreen(
                 "UI",
                 "点击视频：${entry.name} wide=$wide startMs=${startMs / 1000}s"
             )
-            // 保留上一次的进度和封面，播放器随后会持续回写
-            SourceStore.record(
-                sourceId = source.id,
-                path = entry.href,
-                name = entry.name,
-                positionMs = startMs,
-                durationMs = saved?.durationMs ?: 0L,
-                coverPath = saved?.coverPath
-            )
+            // 保留上一次的进度和封面，播放器随后会持续回写；没有历史时不预先写一条 0 进度记录
+            if (saved != null) {
+                SourceStore.record(
+                    sourceId = source.id,
+                    path = entry.href,
+                    name = entry.name,
+                    positionMs = saved.positionMs,
+                    durationMs = saved.durationMs,
+                    coverPath = saved.coverPath
+                )
+            }
             playingSubtitles = emptyList()
             playing = entry
         }

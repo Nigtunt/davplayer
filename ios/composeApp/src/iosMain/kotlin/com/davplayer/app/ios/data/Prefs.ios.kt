@@ -1,7 +1,9 @@
 package com.davplayer.app.ios.data
 
 import platform.Foundation.NSDate
+import platform.Foundation.NSDateFormatter
 import platform.Foundation.NSUserDefaults
+import platform.Foundation.dateWithTimeIntervalSince1970
 import platform.Foundation.timeIntervalSince1970
 
 private const val KEY_PRIVACY = "privacyMode"
@@ -24,3 +26,9 @@ actual fun writeSetting(key: String, value: String) {
 
 actual fun nowMillis(): Long =
     (NSDate().timeIntervalSince1970 * 1000.0).toLong()
+
+actual fun formatSyncTime(epochMs: Long): String {
+    val formatter = NSDateFormatter()
+    formatter.dateFormat = "MM-dd HH:mm"
+    return formatter.stringFromDate(NSDate.dateWithTimeIntervalSince1970(epochMs / 1000.0))
+}

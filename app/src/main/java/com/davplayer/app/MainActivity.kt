@@ -206,6 +206,9 @@ fun App() {
     val update = remember { UpdateState() }
     val currentVersion = remember { Updater.currentVersion(ctx) }
     LaunchedEffect(Unit) {
+        if (settings.videoSyncPath.isNotBlank()) {
+            VideoSyncManager.syncInBackground(ctx, immediate = true)
+        }
         val sp = ctx.getSharedPreferences("settings", Context.MODE_PRIVATE)
         val last = sp.getLong("lastUpdateCheck", 0L)
         if (System.currentTimeMillis() - last > 24 * 3600_000L) {
@@ -472,8 +475,16 @@ fun BrowseScreen(
         loading = false
     }
 
-    // 视频行进度：整目录一次读入，按 href 匹配
-    val historyMap = remember(resumeTick, path) { historyStore.list().associateBy { it.href } }
+    // 视频行进度：整目录一次读入，按规范化路径匹配（跨端同步后自动刷新）
+    val syncRev = VideoSyncManager.revision
+    val historyMap = remember(resumeTick, syncRev, path) {
+        historyStore.list()
+            .mapNotNull { item ->
+                val key = canonicalVideoKey(item.href)
+                if (key.isEmpty()) null else key to item
+            }
+            .toMap()
+    }
 
     BackHandler(enabled = stack.size > 1) {
         if (stack.size > 1) stack.removeAt(stack.size - 1)
@@ -657,7 +668,7 @@ fun BrowseScreen(
                                         if (isVideoFile(entry.name)) {
                                             VideoGridCard(
                                                 entry = entry,
-                                                history = historyMap[entry.href],
+                                                history = historyMap[canonicalVideoKey(entry.href)],
                                                 historyStore = historyStore,
                                                 resumeTick = resumeTick,
                                                 modifier = Modifier.weight(1f),
@@ -680,7 +691,7 @@ fun BrowseScreen(
                             items(filesForFilter, key = { it.href }) { entry ->
                                 SwipeableBrowseRow(
                                     entry = entry,
-                                    history = historyMap[entry.href],
+                                    history = historyMap[canonicalVideoKey(entry.href)],
                                     historyStore = historyStore,
                                     resumeTick = resumeTick,
                                     onClick = { openFileEntry(entry) },
@@ -1927,8 +1938,16 @@ fun HistoryScreen(onJumpToDir: (String) -> Unit = {}) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
     }
 
-    val items = remember(resumeTick) { store.list() }
+    val syncRev = VideoSyncManager.revision
+    val items = remember(resumeTick, syncRev) { store.list() }
+    val syncScope = rememberCoroutineScope()
     val fmt = remember { SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()) }
+
+    LaunchedEffect(seg, resumeTick) {
+        if (seg == 0 && settings.videoSyncPath.isNotBlank()) {
+            VideoSyncManager.syncNow(ctx)
+        }
+    }
 
     // 漫画封面：加密缓存 + 认证（AES-GCM + Android KeyStore）
     val komgaClient = remember {
@@ -1959,19 +1978,48 @@ fun HistoryScreen(onJumpToDir: (String) -> Unit = {}) {
     }
 
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-        Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 6.dp)) {
-            Text(
-                "历史",
-                fontSize = 20.sp,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurface,
-                letterSpacing = (-0.4).sp
-            )
-            Text(
-                "视频播放与漫画阅读记录",
-                fontSize = 10.sp,
-                color = extra.textMuted
-            )
+        Row(
+            Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 12.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "历史",
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    letterSpacing = (-0.4).sp
+                )
+                val subText = if (seg == 0 && settings.videoSyncPath.isNotBlank()) {
+                    when {
+                        VideoSyncManager.syncing -> "正在同步视频进度…"
+                        VideoSyncManager.lastError != null -> "同步失败：${VideoSyncManager.lastError}"
+                        else -> "视频进度已开启 WebDAV 同步"
+                    }
+                } else {
+                    "视频播放与漫画阅读记录"
+                }
+                Text(
+                    subText,
+                    fontSize = 10.sp,
+                    color = if (seg == 0 && VideoSyncManager.lastError != null && !VideoSyncManager.syncing)
+                        MaterialTheme.colorScheme.error else extra.textMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            if (seg == 0 && settings.videoSyncPath.isNotBlank()) {
+                IconButton(
+                    enabled = !VideoSyncManager.syncing,
+                    onClick = { syncScope.launch { VideoSyncManager.syncNow(ctx) } }
+                ) {
+                    if (VideoSyncManager.syncing) {
+                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(Icons.Default.Refresh, "同步视频进度", tint = MaterialTheme.colorScheme.primary)
+                    }
+                }
+            }
         }
         Row(
             Modifier
@@ -2099,6 +2147,9 @@ fun HistoryScreen(onJumpToDir: (String) -> Unit = {}) {
                                     menuOpen = false
                                     store.remove(item.href)
                                     resumeTick++
+                                    if (settings.videoSyncPath.isNotBlank()) {
+                                        VideoSyncManager.syncInBackground(ctx, immediate = true)
+                                    }
                                 }
                             )
                         }
@@ -2550,6 +2601,155 @@ fun SettingsScreen(
                                 onChanged()
                             }, shape = RoundedCornerShape(999.dp)) { Text("保存") }
                             OutlinedButton(onClick = { showForm = false }, shape = RoundedCornerShape(999.dp)) { Text("取消") }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---------- 视频进度 WebDAV 同步 ----------
+        item { GroupLabel("视频进度同步") }
+        item {
+            var savedSyncPath by remember { mutableStateOf(settings.videoSyncPath) }
+            var syncPath by remember { mutableStateOf(settings.videoSyncPath) }
+            var syncMsg by remember { mutableStateOf<String?>(null) }
+            val scope = rememberCoroutineScope()
+            val fmt = remember { SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()) }
+            val previewTarget = remember(syncPath, sources, activeId) {
+                resolveVideoSyncTarget(syncPath, sources, sources.firstOrNull { it.id == activeId } ?: sources.firstOrNull())
+            }
+            val enabled = savedSyncPath.isNotBlank()
+            val displayLastSync = if (VideoSyncManager.lastSyncedAt > 0L) VideoSyncManager.lastSyncedAt else settings.videoSyncLastAt
+            val displayCount = if (VideoSyncManager.lastSyncedCount >= 0) VideoSyncManager.lastSyncedCount else settings.videoSyncLastCount
+            val displaySummary = VideoSyncManager.lastSummary ?: settings.videoSyncLastSummary.takeIf { it.isNotBlank() }
+            val activeError = if (enabled) VideoSyncManager.lastError else null
+
+            val (badgeText, badgeFg, badgeBg) = when {
+                !enabled -> Triple("未开启", MaterialTheme.colorScheme.onSurfaceVariant, davExtra().pill)
+                VideoSyncManager.syncing -> Triple("同步中…", MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.primary.copy(alpha = 0.12f))
+                activeError != null -> Triple("同步失败", MaterialTheme.colorScheme.error, MaterialTheme.colorScheme.error.copy(alpha = 0.12f))
+                displayLastSync > 0L -> Triple("已同步", Color(0xFF16A34A), Color(0xFF16A34A).copy(alpha = 0.14f))
+                else -> Triple("待同步", MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.primary.copy(alpha = 0.12f))
+            }
+
+            SettingsBlock {
+                Row(Modifier.padding(13.dp), verticalAlignment = Alignment.CenterVertically) {
+                    SIcon("🔄")
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("WebDAV 进度同步", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "填写挂载路径（如 /dav/local）自动复用当前 WebDAV 源，也支持完整 URL",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(badgeBg)
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                    ) {
+                        Text(badgeText, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = badgeFg)
+                    }
+                }
+                Column(
+                    Modifier.fillMaxWidth().padding(start = 13.dp, end = 13.dp, bottom = 13.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = syncPath,
+                        onValueChange = { syncPath = it; syncMsg = null },
+                        label = { Text("同步目录（如 /dav/local 或完整 WebDAV 地址）") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (syncPath.isNotBlank()) {
+                        Text(
+                            previewTarget?.let { "目标文件：${it.fileUrl}" }
+                                ?: "请先添加至少一个 WebDAV 源，或填写完整 http(s):// 地址",
+                            fontSize = 11.sp,
+                            color = if (previewTarget != null) MaterialTheme.colorScheme.onSurfaceVariant
+                            else MaterialTheme.colorScheme.error
+                        )
+                    }
+                    if (enabled) {
+                        Text(
+                            if (displayLastSync > 0L) {
+                                buildString {
+                                    append("上次同步：").append(fmt.format(Date(displayLastSync)))
+                                    if (displayCount >= 0) append(" · 云端 ").append(displayCount).append(" 条记录")
+                                    displaySummary?.let { append(" · ").append(it) }
+                                }
+                            } else {
+                                "尚未同步，点击「保存并同步」即可建立云端进度文件"
+                            },
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    val statusMsg = syncMsg ?: activeError?.let { "✗ $it" }
+                    statusMsg?.let { msg ->
+                        Text(
+                            msg,
+                            color = if (msg.startsWith("✓")) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            enabled = !VideoSyncManager.syncing,
+                            shape = RoundedCornerShape(999.dp),
+                            onClick = {
+                                val cleaned = syncPath.trim()
+                                settings.videoSyncPath = cleaned
+                                savedSyncPath = cleaned
+                                if (cleaned.isEmpty()) {
+                                    settings.videoSyncLastAt = 0L
+                                    settings.videoSyncLastCount = -1
+                                    settings.videoSyncLastSummary = ""
+                                    VideoSyncManager.clearStatus()
+                                    syncMsg = "✓ 已关闭同步"
+                                    return@Button
+                                }
+                                scope.launch {
+                                    syncMsg = null
+                                    val res = VideoSyncManager.syncNow(ctx, forceUploadIfMissing = true)
+                                    syncMsg = if (res.ok) res.message else "✗ ${res.message}"
+                                }
+                            }
+                        ) {
+                            Text(if (VideoSyncManager.syncing) "同步中…" else "保存并同步")
+                        }
+                        if (enabled) {
+                            OutlinedButton(
+                                enabled = !VideoSyncManager.syncing,
+                                shape = RoundedCornerShape(999.dp),
+                                onClick = {
+                                    scope.launch {
+                                        syncMsg = null
+                                        val res = VideoSyncManager.syncNow(ctx, forceUploadIfMissing = true)
+                                        syncMsg = if (res.ok) res.message else "✗ ${res.message}"
+                                    }
+                                }
+                            ) { Text("立即同步") }
+                            OutlinedButton(
+                                enabled = !VideoSyncManager.syncing,
+                                shape = RoundedCornerShape(999.dp),
+                                onClick = {
+                                    syncPath = ""
+                                    savedSyncPath = ""
+                                    settings.videoSyncPath = ""
+                                    settings.videoSyncLastAt = 0L
+                                    settings.videoSyncLastCount = -1
+                                    settings.videoSyncLastSummary = ""
+                                    VideoSyncManager.clearStatus()
+                                    syncMsg = "✓ 已关闭同步"
+                                }
+                            ) { Text("关闭") }
                         }
                     }
                 }
