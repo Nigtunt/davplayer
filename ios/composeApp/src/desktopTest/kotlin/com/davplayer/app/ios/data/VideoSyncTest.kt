@@ -56,6 +56,12 @@ class VideoSyncTest {
 
         val r6 = resolveVideoSyncTarget("https://nas.example.com/custom/my.json", sources, active)
         assertEquals("https://nas.example.com/custom/my.json", r6?.fileUrl)
+
+        // 未匹配任何源的 origin 不携带其他源凭据
+        val r7 = resolveVideoSyncTarget("https://other.example.com/sync", sources, active)
+        assertEquals("https://other.example.com/sync/video-history.json", r7?.fileUrl)
+        assertEquals("", r7?.user)
+        assertEquals("", r7?.pass)
     }
 
     @Test

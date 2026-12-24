@@ -7,6 +7,7 @@ import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -273,8 +274,6 @@ fun resolveVideoSyncTarget(
         val fileUrl = if (clean.lowercase().endsWith(".json")) clean else "$clean/$VIDEO_SYNC_FILENAME"
         val targetOrigin = urlOriginOf(fileUrl)
         val matched = sources.firstOrNull { urlOriginOf(it.url) == targetOrigin }
-            ?: activeSource
-            ?: sources.firstOrNull()
         return VideoSyncTarget(
             fileUrl = fileUrl,
             user = matched?.user.orEmpty(),
@@ -521,35 +520,39 @@ object VideoSyncManager {
             withContext(Dispatchers.Main) {
                 syncing = true
             }
-            val settings = Settings(appCtx)
-            val target = resolveVideoSyncTarget(
-                settings.videoSyncPath,
-                settings.getSources(),
-                settings.activeSource()
-            ) ?: return finishError("未配置视频同步目录或 WebDAV 源")
-
-            val historyStore = HistoryStore(appCtx)
-            val outcome = executeSyncWithRetry(
-                forceUploadIfMissing = forceUploadIfMissing,
-                nowProvider = { System.currentTimeMillis() },
-                fetchRemote = { fetchRemote(target) },
-                readLocal = { historyStore.listAllIncludingDeleted().map { it.toSyncRecord() } },
-                writeLocal = { merged ->
-                    historyStore.applyMerged(merged)
-                    withContext(Dispatchers.Main) {
-                        revision++
+            // 记录本次尝试时间：失败后同样受 30s 节流约束，避免播放中反复重试
+            lastAutoSyncMs = System.currentTimeMillis()
+            val outcome = withContext(Dispatchers.IO) {
+                val settings = Settings(appCtx)
+                val target = resolveVideoSyncTarget(
+                    settings.videoSyncPath,
+                    settings.getSources(),
+                    settings.activeSource()
+                ) ?: return@withContext null
+                val historyStore = HistoryStore(appCtx)
+                executeSyncWithRetry(
+                    forceUploadIfMissing = forceUploadIfMissing,
+                    nowProvider = { System.currentTimeMillis() },
+                    fetchRemote = { fetchRemote(target) },
+                    readLocal = { historyStore.listAllIncludingDeleted().map { it.toSyncRecord() } },
+                    writeLocal = { merged ->
+                        historyStore.applyMerged(merged)
+                        withContext(Dispatchers.Main) {
+                            revision++
+                        }
+                    },
+                    putRemote = { payload, ifMatchEtag -> putRemote(target, payload, ifMatchEtag) },
+                    onConflictRetry = { attempt, reason ->
+                        AppLog.log("SYNC", "重试 #$attempt: $reason")
                     }
-                },
-                putRemote = { payload, ifMatchEtag -> putRemote(target, payload, ifMatchEtag) },
-                onConflictRetry = { attempt, reason ->
-                    AppLog.log("SYNC", "重试 #$attempt: $reason")
-                }
-            )
+                )
+            } ?: return finishError("未配置视频同步目录或 WebDAV 源")
 
+            val settings = Settings(appCtx)
             settings.videoSyncLastAt = outcome.syncedAt
             settings.videoSyncLastCount = outcome.activeCount
             settings.videoSyncLastSummary = outcome.summary
-            lastAutoSyncMs = outcome.syncedAt
+            lastAutoSyncMs = System.currentTimeMillis()
             withContext(Dispatchers.Main) {
                 lastSyncedAt = outcome.syncedAt
                 lastSyncedCount = outcome.activeCount
@@ -571,10 +574,13 @@ object VideoSyncManager {
             AppLog.log("SYNC", "视频进度同步失败: $msg")
             return finishError(msg)
         } finally {
-            withContext(Dispatchers.Main) {
-                syncing = false
+            try {
+                withContext(NonCancellable + Dispatchers.Main) {
+                    syncing = false
+                }
+            } finally {
+                mutex.unlock()
             }
-            mutex.unlock()
         }
     }
 

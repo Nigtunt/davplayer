@@ -232,6 +232,11 @@ data class HistoryItem(
 
 class HistoryStore(private val ctx: Context) {
 
+    companion object {
+        /** 多个 HistoryStore 实例（Activity、后台同步）共享同一把锁，避免并发读改写 history.json */
+        private val LOCK = Any()
+    }
+
     private val file: File get() = File(ctx.filesDir, "history.json")
     private val coverDir: File get() = File(ctx.filesDir, "covers").apply { mkdirs() }
 
@@ -241,41 +246,44 @@ class HistoryStore(private val ctx: Context) {
         MessageDigest.getInstance("MD5").digest(s.toByteArray())
             .joinToString("") { "%02x".format(it) }
 
-    @Synchronized
-    fun listAllIncludingDeleted(): List<HistoryItem> {
-        if (!file.exists()) return emptyList()
-        return runCatching {
-            val arr = JSONArray(file.readText())
-            (0 until arr.length()).map { i ->
-                val o = arr.getJSONObject(i)
-                HistoryItem(
-                    href = o.getString("href"),
-                    title = o.optString("title"),
-                    positionMs = o.optLong("positionMs"),
-                    durationMs = o.optLong("durationMs"),
-                    updatedAt = o.optLong("updatedAt"),
-                    deletedAt = o.optLong("deletedAt", 0L)
-                )
-            }
-        }.getOrDefault(emptyList())
+    fun listAllIncludingDeleted(): List<HistoryItem> = synchronized(LOCK) {
+        if (!file.exists()) {
+            emptyList()
+        } else {
+            runCatching {
+                val arr = JSONArray(file.readText())
+                (0 until arr.length()).map { i ->
+                    val o = arr.getJSONObject(i)
+                    HistoryItem(
+                        href = o.getString("href"),
+                        title = o.optString("title"),
+                        positionMs = o.optLong("positionMs"),
+                        durationMs = o.optLong("durationMs"),
+                        updatedAt = o.optLong("updatedAt"),
+                        deletedAt = o.optLong("deletedAt", 0L)
+                    )
+                }
+            }.getOrDefault(emptyList())
+        }
     }
 
-    @Synchronized
-    fun list(): List<HistoryItem> =
+    fun list(): List<HistoryItem> = synchronized(LOCK) {
         listAllIncludingDeleted()
             .filter { it.isActive }
             .sortedByDescending { it.updatedAt }
-
-    fun get(href: String): HistoryItem? {
-        val targetKey = canonicalVideoKey(href)
-        val active = list()
-        if (targetKey.isNotEmpty()) {
-            active.firstOrNull { canonicalVideoKey(it.href) == targetKey }?.let { return it }
-        }
-        return active.firstOrNull { it.href == href }
     }
 
-    @Synchronized
+    fun get(href: String): HistoryItem? = synchronized(LOCK) {
+        val targetKey = canonicalVideoKey(href)
+        val active = list()
+        val byKey = if (targetKey.isNotEmpty()) {
+            active.firstOrNull { canonicalVideoKey(it.href) == targetKey }
+        } else {
+            null
+        }
+        byKey ?: active.firstOrNull { it.href == href }
+    }
+
     private fun writeAll(items: List<HistoryItem>) {
         val now = System.currentTimeMillis()
         val active = items
@@ -297,43 +305,68 @@ class HistoryStore(private val ctx: Context) {
                 if (h.deletedAt > 0L) put("deletedAt", h.deletedAt)
             })
         }
-        file.writeText(arr.toString())
-    }
-
-    @Synchronized
-    fun upsert(item: HistoryItem) {
-        val key = canonicalVideoKey(item.href)
-        val others = listAllIncludingDeleted().filterNot {
-            it.href == item.href || (key.isNotEmpty() && canonicalVideoKey(it.href) == key)
+        val text = arr.toString()
+        val tmp = File(ctx.filesDir, "history.json.tmp")
+        runCatching {
+            tmp.writeText(text)
+            if (!tmp.renameTo(file)) {
+                file.writeText(text)
+                tmp.delete()
+            }
+        }.onFailure {
+            file.writeText(text)
+            tmp.delete()
         }
-        writeAll(others + item.copy(deletedAt = 0L))
     }
 
-    @Synchronized
-    fun remove(href: String) {
-        val key = canonicalVideoKey(href)
+    fun upsert(item: HistoryItem) = synchronized(LOCK) {
+        val key = canonicalVideoKey(item.href)
         val all = listAllIncludingDeleted()
         val existing = all.firstOrNull {
-            it.href == href || (key.isNotEmpty() && canonicalVideoKey(it.href) == key)
+            it.href == item.href || (key.isNotEmpty() && canonicalVideoKey(it.href) == key)
         }
         val others = all.filterNot {
-            it.href == href || (key.isNotEmpty() && canonicalVideoKey(it.href) == key)
+            it.href == item.href || (key.isNotEmpty() && canonicalVideoKey(it.href) == key)
         }
-        val now = System.currentTimeMillis()
-        val tombstone = HistoryItem(
-            href = existing?.href ?: href,
-            title = existing?.title.orEmpty(),
-            positionMs = 0L,
-            durationMs = existing?.durationMs ?: 0L,
-            updatedAt = existing?.updatedAt ?: now,
-            deletedAt = maxOf(now, (existing?.updatedAt ?: 0L) + 1L)
+        val merged = item.copy(
+            durationMs = if (item.durationMs > 0L) item.durationMs else existing?.durationMs ?: 0L,
+            // 进度位置没变时保留原 updatedAt，避免打开视频/停留在起点也刷新时间，
+            // 进而在 LWW 合并里覆盖另一台设备的较新进度
+            updatedAt = if (existing != null && existing.isActive && existing.positionMs == item.positionMs) {
+                existing.updatedAt
+            } else {
+                item.updatedAt
+            },
+            deletedAt = 0L
         )
-        writeAll(others + tombstone)
-        coverFile(href).delete()
+        writeAll(others + merged)
     }
 
-    @Synchronized
-    fun applyMerged(records: List<SyncVideoRecord>) {
+    fun remove(href: String) {
+        synchronized(LOCK) {
+            val key = canonicalVideoKey(href)
+            val all = listAllIncludingDeleted()
+            val existing = all.firstOrNull {
+                it.href == href || (key.isNotEmpty() && canonicalVideoKey(it.href) == key)
+            }
+            val others = all.filterNot {
+                it.href == href || (key.isNotEmpty() && canonicalVideoKey(it.href) == key)
+            }
+            val now = System.currentTimeMillis()
+            val tombstone = HistoryItem(
+                href = existing?.href ?: href,
+                title = existing?.title.orEmpty(),
+                positionMs = 0L,
+                durationMs = existing?.durationMs ?: 0L,
+                updatedAt = existing?.updatedAt ?: now,
+                deletedAt = maxOf(now, (existing?.updatedAt ?: 0L) + 1L)
+            )
+            writeAll(others + tombstone)
+            coverFile(href).delete()
+        }
+    }
+
+    fun applyMerged(records: List<SyncVideoRecord>) = synchronized(LOCK) {
         val existingByKey = listAllIncludingDeleted()
             .associateBy { canonicalVideoKey(it.href) }
         val converted = records.map { r ->

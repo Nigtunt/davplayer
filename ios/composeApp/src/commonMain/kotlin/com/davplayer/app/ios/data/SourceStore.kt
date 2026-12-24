@@ -190,13 +190,18 @@ object SourceStore {
             (it.sourceId == sourceId && it.path == path) ||
                 (key.isNotEmpty() && canonicalVideoKey(it.path) == key)
         }
+        val pos = positionMs.coerceAtLeast(0L)
+        val dur = durationMs.coerceAtLeast(0L).let { if (it > 0L) it else previous?.durationMs ?: 0L }
+        val samePosition = previous != null && previous.isActive && previous.positionMs == pos
         val item = PlayProgress(
             sourceId = sourceId,
             path = path,
             name = name,
-            positionMs = positionMs.coerceAtLeast(0L),
-            durationMs = durationMs.coerceAtLeast(0L),
-            updatedAt = nowMillis(),
+            positionMs = pos,
+            durationMs = dur,
+            // 进度位置没变时保留原 updatedAt，避免打开视频/停在起点也刷新时间，
+            // 进而在 LWW 合并里覆盖另一台设备的较新进度
+            updatedAt = if (samePosition && previous != null) previous.updatedAt else nowMillis(),
             coverPath = coverPath ?: previous?.coverPath,
             deletedAt = 0L
         )

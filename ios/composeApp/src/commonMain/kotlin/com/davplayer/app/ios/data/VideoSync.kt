@@ -20,6 +20,7 @@ import io.ktor.http.takeFrom
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -299,9 +300,8 @@ fun resolveVideoSyncTarget(
         val clean = trimmed.trimEnd('/')
         val fileUrl = if (clean.lowercase().endsWith(".json")) clean else "$clean/$VIDEO_SYNC_FILENAME"
         val targetOrigin = sourceOriginOf(fileUrl)
+        // 只在 origin 匹配到已配置源时附带该源凭据，避免把凭据发送给其他地址
         val matched = sources.firstOrNull { sourceOriginOf(it.url) == targetOrigin }
-            ?: activeSource
-            ?: sources.firstOrNull()
         return VideoSyncTarget(
             fileUrl = fileUrl,
             user = matched?.user.orEmpty(),
@@ -555,6 +555,8 @@ object VideoSyncManager {
         }
         try {
             withContext(Dispatchers.Main) { syncing = true }
+            // 记录本次尝试时间：失败后同样受 30s 节流约束，避免播放中反复重试
+            lastAutoSyncMs = nowMillis()
             val target = resolveVideoSyncTarget(
                 SourceStore.videoSyncPath,
                 SourceStore.sources,
@@ -577,7 +579,7 @@ object VideoSyncManager {
                 }
             )
 
-            lastAutoSyncMs = outcome.syncedAt
+            lastAutoSyncMs = nowMillis()
             withContext(Dispatchers.Main) {
                 SourceStore.updateVideoSyncResult(outcome.syncedAt, outcome.activeCount, outcome.summary)
                 lastSyncedAt = outcome.syncedAt
@@ -600,8 +602,11 @@ object VideoSyncManager {
             AppLog.warn("Sync", "视频进度同步失败: $msg")
             return finishError(msg)
         } finally {
-            withContext(Dispatchers.Main) { syncing = false }
-            mutex.unlock()
+            try {
+                withContext(NonCancellable + Dispatchers.Main) { syncing = false }
+            } finally {
+                mutex.unlock()
+            }
         }
     }
 
