@@ -44,6 +44,8 @@ object SourceStore {
     private const val KEY_HISTORY = "history.v1"
     private const val KEY_VIDEO_SYNC_PATH = "videoSyncPath"
     private const val KEY_VIDEO_SYNC_LAST_AT = "videoSyncLastAt"
+    private const val KEY_VIDEO_SYNC_LAST_COUNT = "videoSyncLastCount"
+    private const val KEY_VIDEO_SYNC_LAST_SUMMARY = "videoSyncLastSummary"
     private const val MAX_HISTORY = 200
 
     var sources: List<DavSource> by mutableStateOf(loadSources())
@@ -61,6 +63,12 @@ object SourceStore {
     var videoSyncLastAt: Long by mutableStateOf(readSetting(KEY_VIDEO_SYNC_LAST_AT)?.toLongOrNull() ?: 0L)
         private set
 
+    var videoSyncLastCount: Int by mutableStateOf(readSetting(KEY_VIDEO_SYNC_LAST_COUNT)?.toIntOrNull() ?: -1)
+        private set
+
+    var videoSyncLastSummary: String by mutableStateOf(readSetting(KEY_VIDEO_SYNC_LAST_SUMMARY).orEmpty())
+        private set
+
     fun updateVideoSyncPath(path: String) {
         val cleaned = path.trim()
         videoSyncPath = cleaned
@@ -70,6 +78,24 @@ object SourceStore {
     fun updateVideoSyncLastAt(ts: Long) {
         videoSyncLastAt = ts
         writeSetting(KEY_VIDEO_SYNC_LAST_AT, ts.toString())
+    }
+
+    fun updateVideoSyncResult(syncedAt: Long, activeCount: Int, summary: String) {
+        videoSyncLastAt = syncedAt
+        videoSyncLastCount = activeCount
+        videoSyncLastSummary = summary
+        writeSetting(KEY_VIDEO_SYNC_LAST_AT, syncedAt.toString())
+        writeSetting(KEY_VIDEO_SYNC_LAST_COUNT, activeCount.toString())
+        writeSetting(KEY_VIDEO_SYNC_LAST_SUMMARY, summary)
+    }
+
+    fun clearVideoSyncStatus() {
+        videoSyncLastAt = 0L
+        videoSyncLastCount = -1
+        videoSyncLastSummary = ""
+        writeSetting(KEY_VIDEO_SYNC_LAST_AT, "0")
+        writeSetting(KEY_VIDEO_SYNC_LAST_COUNT, "-1")
+        writeSetting(KEY_VIDEO_SYNC_LAST_SUMMARY, "")
     }
 
     private fun filterActive(items: List<PlayProgress>): List<PlayProgress> =

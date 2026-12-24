@@ -207,6 +207,14 @@ class Settings(ctx: Context) {
     var videoSyncLastAt: Long
         get() = sp.getLong("videoSyncLastAt", 0L)
         set(v) = sp.edit().putLong("videoSyncLastAt", v).apply()
+
+    var videoSyncLastCount: Int
+        get() = sp.getInt("videoSyncLastCount", -1)
+        set(v) = sp.edit().putInt("videoSyncLastCount", v).apply()
+
+    var videoSyncLastSummary: String
+        get() = sp.getString("videoSyncLastSummary", "") ?: ""
+        set(v) = sp.edit().putString("videoSyncLastSummary", v).apply()
 }
 
 data class HistoryItem(

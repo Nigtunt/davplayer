@@ -54,6 +54,113 @@ data class VideoSyncResult(
     val syncedAt: Long = 0L
 )
 
+data class RemoteSyncSnapshot(
+    val records: List<SyncVideoRecord>,
+    val missing: Boolean,
+    val etag: String?
+)
+
+enum class SyncPutStatus {
+    OK,
+    PRECONDITION_FAILED,
+    PRECONDITION_UNSUPPORTED
+}
+
+internal fun isStrongEtag(etag: String?): Boolean =
+    !etag.isNullOrBlank() && !etag.trim().startsWith("W/", ignoreCase = true)
+
+data class SyncEngineOutcome(
+    val merged: List<SyncVideoRecord>,
+    val activeCount: Int,
+    val localChanged: Boolean,
+    val uploaded: Boolean,
+    val summary: String,
+    val retriedConflict: Boolean,
+    val syncedAt: Long
+)
+
+internal suspend fun executeSyncWithRetry(
+    forceUploadIfMissing: Boolean,
+    nowProvider: () -> Long,
+    fetchRemote: suspend () -> RemoteSyncSnapshot,
+    readLocal: suspend () -> List<SyncVideoRecord>,
+    writeLocal: suspend (List<SyncVideoRecord>) -> Unit,
+    putRemote: suspend (payload: String, ifMatchEtag: String?) -> SyncPutStatus,
+    onConflictRetry: (attempt: Int, reason: String) -> Unit = { _, _ -> }
+): SyncEngineOutcome {
+    var lastFailedEtag: String? = null
+    var allowIfMatch = true
+    var retriedConflict = false
+    var anyLocalChanged = false
+
+    for (attempt in 0..2) {
+        val snapshot = fetchRemote()
+        val local = readLocal()
+        val now = nowProvider()
+        val merged = mergeVideoRecords(local, snapshot.records, now)
+        val activeCount = merged.count { it.isActive }
+
+        val localChanged = !recordsContentEquals(local, merged)
+        if (localChanged) {
+            writeLocal(merged)
+            anyLocalChanged = true
+        }
+
+        val needUpload = !recordsContentEquals(snapshot.records, merged) ||
+            (snapshot.missing && (merged.isNotEmpty() || forceUploadIfMissing))
+        if (!needUpload) {
+            val summary = if (anyLocalChanged) "已拉取远端进度" else "已是最新"
+            return SyncEngineOutcome(
+                merged = merged,
+                activeCount = activeCount,
+                localChanged = anyLocalChanged,
+                uploaded = false,
+                summary = summary,
+                retriedConflict = retriedConflict,
+                syncedAt = now
+            )
+        }
+
+        val ifMatch = if (allowIfMatch && !snapshot.missing && isStrongEtag(snapshot.etag)) {
+            snapshot.etag!!.trim()
+        } else {
+            null
+        }
+        val payload = encodeSyncPayload(merged, now)
+        when (putRemote(payload, ifMatch)) {
+            SyncPutStatus.OK -> {
+                val summary = if (anyLocalChanged) "已双向合并" else "已上传进度"
+                return SyncEngineOutcome(
+                    merged = merged,
+                    activeCount = activeCount,
+                    localChanged = anyLocalChanged,
+                    uploaded = true,
+                    summary = summary,
+                    retriedConflict = retriedConflict,
+                    syncedAt = now
+                )
+            }
+            SyncPutStatus.PRECONDITION_UNSUPPORTED -> {
+                allowIfMatch = false
+                retriedConflict = true
+                onConflictRetry(attempt + 1, "服务端不支持 If-Match，改为无条件写入重试")
+            }
+            SyncPutStatus.PRECONDITION_FAILED -> {
+                if (lastFailedEtag != null && lastFailedEtag == ifMatch) {
+                    allowIfMatch = false
+                    onConflictRetry(attempt + 1, "服务端对相同 ETag 连续返回 412，改为重新拉取合并后写入")
+                } else {
+                    lastFailedEtag = ifMatch
+                    onConflictRetry(attempt + 1, "检测到远端并发更新 (HTTP 412)，重新拉取合并后重试")
+                }
+                retriedConflict = true
+            }
+        }
+    }
+
+    throw IOException("远端并发更新频繁 (HTTP 412)，请稍后重试")
+}
+
 private const val SYNC_HEX = "0123456789ABCDEF"
 
 private fun isHexDigit(c: Char): Boolean =
@@ -364,11 +471,24 @@ object VideoSyncManager {
     var lastSyncedAt by mutableStateOf(0L)
         private set
 
+    var lastSyncedCount by mutableStateOf(-1)
+        private set
+
+    var lastSummary by mutableStateOf<String?>(null)
+        private set
+
     var lastError by mutableStateOf<String?>(null)
         private set
 
     var revision by mutableStateOf(0)
         private set
+
+    fun clearStatus() {
+        lastError = null
+        lastSyncedAt = 0L
+        lastSyncedCount = -1
+        lastSummary = null
+    }
 
     fun syncInBackground(ctx: Context, immediate: Boolean = false) {
         val appCtx = ctx.applicationContext
@@ -408,41 +528,42 @@ object VideoSyncManager {
                 settings.activeSource()
             ) ?: return finishError("未配置视频同步目录或 WebDAV 源")
 
-            val (remote, remoteMissing) = fetchRemote(target)
             val historyStore = HistoryStore(appCtx)
-            val local = historyStore.listAllIncludingDeleted().map { it.toSyncRecord() }
-            val now = System.currentTimeMillis()
-            val merged = mergeVideoRecords(local, remote, now)
-
-            val localChanged = !recordsContentEquals(local, merged)
-            if (localChanged) {
-                historyStore.applyMerged(merged)
-                withContext(Dispatchers.Main) {
-                    revision++
+            val outcome = executeSyncWithRetry(
+                forceUploadIfMissing = forceUploadIfMissing,
+                nowProvider = { System.currentTimeMillis() },
+                fetchRemote = { fetchRemote(target) },
+                readLocal = { historyStore.listAllIncludingDeleted().map { it.toSyncRecord() } },
+                writeLocal = { merged ->
+                    historyStore.applyMerged(merged)
+                    withContext(Dispatchers.Main) {
+                        revision++
+                    }
+                },
+                putRemote = { payload, ifMatchEtag -> putRemote(target, payload, ifMatchEtag) },
+                onConflictRetry = { attempt, reason ->
+                    AppLog.log("SYNC", "重试 #$attempt: $reason")
                 }
-            }
+            )
 
-            val needUpload = !recordsContentEquals(remote, merged) ||
-                (remoteMissing && (merged.isNotEmpty() || forceUploadIfMissing))
-            if (needUpload) {
-                val payload = encodeSyncPayload(merged, now)
-                putRemote(target, payload)
-            }
-
-            settings.videoSyncLastAt = now
-            lastAutoSyncMs = now
+            settings.videoSyncLastAt = outcome.syncedAt
+            settings.videoSyncLastCount = outcome.activeCount
+            settings.videoSyncLastSummary = outcome.summary
+            lastAutoSyncMs = outcome.syncedAt
             withContext(Dispatchers.Main) {
-                lastSyncedAt = now
+                lastSyncedAt = outcome.syncedAt
+                lastSyncedCount = outcome.activeCount
+                lastSummary = outcome.summary
                 lastError = null
             }
-            val msg = when {
-                localChanged && needUpload -> "✓ 已双向合并（${merged.count { it.isActive }} 条记录）"
-                localChanged -> "✓ 已拉取远端进度（${merged.count { it.isActive }} 条记录）"
-                needUpload -> "✓ 已上传进度（${merged.count { it.isActive }} 条记录）"
-                else -> "✓ 已是最新（${merged.count { it.isActive }} 条记录）"
-            }
+            val msg = "✓ ${outcome.summary}（${outcome.activeCount} 条记录）"
             AppLog.log("SYNC", "视频进度同步完成: $msg")
-            return VideoSyncResult(ok = true, message = msg, changed = localChanged, syncedAt = now)
+            return VideoSyncResult(
+                ok = true,
+                message = msg,
+                changed = outcome.localChanged,
+                syncedAt = outcome.syncedAt
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -464,40 +585,48 @@ object VideoSyncManager {
         return VideoSyncResult(ok = false, message = msg)
     }
 
-    private fun fetchRemote(target: VideoSyncTarget): Pair<List<SyncVideoRecord>, Boolean> = run {
+    private fun fetchRemote(target: VideoSyncTarget): RemoteSyncSnapshot {
         val builder = Request.Builder().url(target.fileUrl).get()
         if (target.user.isNotBlank()) {
             builder.header("Authorization", Credentials.basic(target.user, target.pass))
         }
-        http.newCall(builder.build()).execute().use { resp ->
+        return http.newCall(builder.build()).execute().use { resp ->
             when {
-                resp.code == 404 -> emptyList<SyncVideoRecord>() to true
+                resp.code == 404 -> RemoteSyncSnapshot(emptyList(), missing = true, etag = null)
                 resp.code == 401 || resp.code == 403 ->
                     throw IOException("同步读取失败 (HTTP ${resp.code})：请检查 WebDAV 账号和权限")
                 resp.code !in 200..299 ->
                     throw IOException("同步读取失败: HTTP ${resp.code}")
                 else -> {
                     val body = resp.body?.string().orEmpty()
-                    if (body.isBlank()) emptyList<SyncVideoRecord>() to false
-                    else parseSyncPayload(body) to false
+                    val etag = resp.header("ETag")
+                    val records = if (body.isBlank()) emptyList() else parseSyncPayload(body)
+                    RemoteSyncSnapshot(records = records, missing = false, etag = etag)
                 }
             }
         }
     }
 
-    private fun putRemote(target: VideoSyncTarget, jsonBody: String) {
+    private fun putRemote(target: VideoSyncTarget, jsonBody: String, ifMatchEtag: String?): SyncPutStatus {
         val body = jsonBody.toRequestBody("application/json; charset=utf-8".toMediaType())
         val builder = Request.Builder().url(target.fileUrl).put(body)
         if (target.user.isNotBlank()) {
             builder.header("Authorization", Credentials.basic(target.user, target.pass))
         }
-        http.newCall(builder.build()).execute().use { resp ->
+        if (!ifMatchEtag.isNullOrBlank()) {
+            builder.header("If-Match", ifMatchEtag)
+        }
+        return http.newCall(builder.build()).execute().use { resp ->
             when {
+                resp.code in 200..299 -> SyncPutStatus.OK
+                resp.code == 412 && !ifMatchEtag.isNullOrBlank() -> SyncPutStatus.PRECONDITION_FAILED
+                (resp.code == 400 || resp.code == 501) && !ifMatchEtag.isNullOrBlank() ->
+                    SyncPutStatus.PRECONDITION_UNSUPPORTED
                 resp.code == 401 || resp.code == 403 ->
                     throw IOException("同步写入失败 (HTTP ${resp.code})：请在 OpenList 检查账号的 WebDAV 管理权限")
                 resp.code == 404 || resp.code == 409 ->
                     throw IOException("同步写入失败 (HTTP ${resp.code})：请确认同步目录已在 OpenList 中挂载且存在")
-                resp.code !in 200..299 ->
+                else ->
                     throw IOException("同步写入失败: HTTP ${resp.code}")
             }
         }

@@ -1,7 +1,9 @@
 package com.davplayer.app.ios.data
 
+import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -111,5 +113,113 @@ class VideoSyncTest {
         assertTrue(recordsContentEquals(original, parsed))
         assertEquals("/dav/剧集/ep01.mkv", parsed[0].key)
         assertEquals(1735032500000, parsed[1].deletedAt)
+    }
+
+    @Test
+    fun isStrongEtagFiltersWeakAndBlankValues() {
+        assertTrue(isStrongEtag("\"abc123\""))
+        assertTrue(isStrongEtag("v1"))
+        assertFalse(isStrongEtag("W/\"abc123\""))
+        assertFalse(isStrongEtag("w/\"abc123\""))
+        assertFalse(isStrongEtag("  "))
+        assertFalse(isStrongEtag(null))
+    }
+
+    @Test
+    fun executeSyncRetriesOn412AndMergesConcurrentRecord() = runBlocking {
+        val now = 1_735_032_000_000L
+        val local = mutableListOf(
+            SyncVideoRecord("/dav/local.mkv", "/dav/local.mkv", "local", 10_000, 100_000, now - 1_000)
+        )
+        var remote = listOf(
+            SyncVideoRecord("/dav/init.mkv", "/dav/init.mkv", "init", 5_000, 50_000, now - 5_000)
+        )
+        var remoteEtag = "\"e1\""
+        val sentIfMatches = mutableListOf<String?>()
+        var putCount = 0
+
+        val outcome = executeSyncWithRetry(
+            forceUploadIfMissing = false,
+            nowProvider = { now },
+            fetchRemote = { RemoteSyncSnapshot(remote, missing = false, etag = remoteEtag) },
+            readLocal = { local.toList() },
+            writeLocal = {
+                local.clear()
+                local.addAll(it)
+            },
+            putRemote = { payload, ifMatch ->
+                putCount++
+                sentIfMatches.add(ifMatch)
+                if (putCount == 1) {
+                    // Simulate another device writing between GET and PUT
+                    remote = remote + SyncVideoRecord("/dav/other.mkv", "/dav/other.mkv", "other", 20_000, 80_000, now - 500)
+                    remoteEtag = "\"e2\""
+                    SyncPutStatus.PRECONDITION_FAILED
+                } else {
+                    remote = parseSyncPayload(payload)
+                    remoteEtag = "\"e3\""
+                    SyncPutStatus.OK
+                }
+            }
+        )
+
+        assertTrue(outcome.retriedConflict)
+        assertTrue(outcome.uploaded)
+        assertEquals<List<String?>>(listOf("\"e1\"", "\"e2\""), sentIfMatches)
+        val keys = outcome.merged.map { it.key }.toSet()
+        assertEquals(setOf("/dav/init.mkv", "/dav/local.mkv", "/dav/other.mkv"), keys)
+    }
+
+    @Test
+    fun executeSyncSkipsWeakEtagAndFallsBackWhenUnsupportedOrStuck412() = runBlocking {
+        val now = 1_735_032_000_000L
+        val local = listOf(
+            SyncVideoRecord("/dav/a.mkv", "/dav/a.mkv", "a", 10_000, 100_000, now - 1_000)
+        )
+
+        // 1. Weak ETag skips If-Match
+        val weakIfMatches = mutableListOf<String?>()
+        executeSyncWithRetry(
+            forceUploadIfMissing = false,
+            nowProvider = { now },
+            fetchRemote = { RemoteSyncSnapshot(emptyList(), missing = false, etag = "W/\"weak\"") },
+            readLocal = { local },
+            writeLocal = {},
+            putRemote = { _, ifMatch ->
+                weakIfMatches.add(ifMatch)
+                SyncPutStatus.OK
+            }
+        )
+        assertEquals<List<String?>>(listOf(null), weakIfMatches)
+
+        // 2. PRECONDITION_UNSUPPORTED falls back to unconditional PUT
+        val unsupportedIfMatches = mutableListOf<String?>()
+        executeSyncWithRetry(
+            forceUploadIfMissing = false,
+            nowProvider = { now },
+            fetchRemote = { RemoteSyncSnapshot(emptyList(), missing = false, etag = "\"strong1\"") },
+            readLocal = { local },
+            writeLocal = {},
+            putRemote = { _, ifMatch ->
+                unsupportedIfMatches.add(ifMatch)
+                if (ifMatch != null) SyncPutStatus.PRECONDITION_UNSUPPORTED else SyncPutStatus.OK
+            }
+        )
+        assertEquals<List<String?>>(listOf("\"strong1\"", null), unsupportedIfMatches)
+
+        // 3. Repeated 412 with identical ETag falls back to unconditional PUT
+        val stuckIfMatches = mutableListOf<String?>()
+        executeSyncWithRetry(
+            forceUploadIfMissing = false,
+            nowProvider = { now },
+            fetchRemote = { RemoteSyncSnapshot(emptyList(), missing = false, etag = "\"same\"") },
+            readLocal = { local },
+            writeLocal = {},
+            putRemote = { _, ifMatch ->
+                stuckIfMatches.add(ifMatch)
+                if (ifMatch != null) SyncPutStatus.PRECONDITION_FAILED else SyncPutStatus.OK
+            }
+        )
+        assertEquals<List<String?>>(listOf("\"same\"", "\"same\"", null), stuckIfMatches)
     }
 }

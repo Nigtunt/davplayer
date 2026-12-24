@@ -20,3 +20,7 @@ actual fun writeSetting(key: String, value: String) {
 }
 
 actual fun nowMillis(): Long = System.currentTimeMillis()
+
+actual fun formatSyncTime(epochMs: Long): String =
+    java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.getDefault())
+        .format(java.util.Date(epochMs))

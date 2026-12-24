@@ -2610,6 +2610,7 @@ fun SettingsScreen(
         // ---------- 视频进度 WebDAV 同步 ----------
         item { GroupLabel("视频进度同步") }
         item {
+            var savedSyncPath by remember { mutableStateOf(settings.videoSyncPath) }
             var syncPath by remember { mutableStateOf(settings.videoSyncPath) }
             var syncMsg by remember { mutableStateOf<String?>(null) }
             val scope = rememberCoroutineScope()
@@ -2617,7 +2618,20 @@ fun SettingsScreen(
             val previewTarget = remember(syncPath, sources, activeId) {
                 resolveVideoSyncTarget(syncPath, sources, sources.firstOrNull { it.id == activeId } ?: sources.firstOrNull())
             }
-            val displayLastSync = maxOf(settings.videoSyncLastAt, VideoSyncManager.lastSyncedAt)
+            val enabled = savedSyncPath.isNotBlank()
+            val displayLastSync = if (VideoSyncManager.lastSyncedAt > 0L) VideoSyncManager.lastSyncedAt else settings.videoSyncLastAt
+            val displayCount = if (VideoSyncManager.lastSyncedCount >= 0) VideoSyncManager.lastSyncedCount else settings.videoSyncLastCount
+            val displaySummary = VideoSyncManager.lastSummary ?: settings.videoSyncLastSummary.takeIf { it.isNotBlank() }
+            val activeError = if (enabled) VideoSyncManager.lastError else null
+
+            val (badgeText, badgeFg, badgeBg) = when {
+                !enabled -> Triple("未开启", MaterialTheme.colorScheme.onSurfaceVariant, davExtra().pill)
+                VideoSyncManager.syncing -> Triple("同步中…", MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.primary.copy(alpha = 0.12f))
+                activeError != null -> Triple("同步失败", MaterialTheme.colorScheme.error, MaterialTheme.colorScheme.error.copy(alpha = 0.12f))
+                displayLastSync > 0L -> Triple("已同步", Color(0xFF16A34A), Color(0xFF16A34A).copy(alpha = 0.14f))
+                else -> Triple("待同步", MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.primary.copy(alpha = 0.12f))
+            }
+
             SettingsBlock {
                 Row(Modifier.padding(13.dp), verticalAlignment = Alignment.CenterVertically) {
                     SIcon("🔄")
@@ -2625,10 +2639,19 @@ fun SettingsScreen(
                     Column(Modifier.weight(1f)) {
                         Text("WebDAV 进度同步", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
                         Text(
-                            "填写挂载路径（如 /local）自动复用当前 WebDAV 源，也支持完整 URL",
+                            "填写挂载路径（如 /dav/local）自动复用当前 WebDAV 源，也支持完整 URL",
                             fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(badgeBg)
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                    ) {
+                        Text(badgeText, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = badgeFg)
                     }
                 }
                 Column(
@@ -2638,7 +2661,7 @@ fun SettingsScreen(
                     OutlinedTextField(
                         value = syncPath,
                         onValueChange = { syncPath = it; syncMsg = null },
-                        label = { Text("同步目录（如 /local 或完整 WebDAV 地址）") },
+                        label = { Text("同步目录（如 /dav/local 或完整 WebDAV 地址）") },
                         singleLine = true,
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.fillMaxWidth()
@@ -2652,14 +2675,22 @@ fun SettingsScreen(
                             else MaterialTheme.colorScheme.error
                         )
                     }
-                    if (displayLastSync > 0L) {
+                    if (enabled) {
                         Text(
-                            "上次同步：${fmt.format(Date(displayLastSync))}",
+                            if (displayLastSync > 0L) {
+                                buildString {
+                                    append("上次同步：").append(fmt.format(Date(displayLastSync)))
+                                    if (displayCount >= 0) append(" · 云端 ").append(displayCount).append(" 条记录")
+                                    displaySummary?.let { append(" · ").append(it) }
+                                }
+                            } else {
+                                "尚未同步，点击「保存并同步」即可建立云端进度文件"
+                            },
                             fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    val statusMsg = syncMsg ?: VideoSyncManager.lastError?.takeIf { settings.videoSyncPath.isNotBlank() }?.let { "✗ $it" }
+                    val statusMsg = syncMsg ?: activeError?.let { "✗ $it" }
                     statusMsg?.let { msg ->
                         Text(
                             msg,
@@ -2675,7 +2706,12 @@ fun SettingsScreen(
                             onClick = {
                                 val cleaned = syncPath.trim()
                                 settings.videoSyncPath = cleaned
+                                savedSyncPath = cleaned
                                 if (cleaned.isEmpty()) {
+                                    settings.videoSyncLastAt = 0L
+                                    settings.videoSyncLastCount = -1
+                                    settings.videoSyncLastSummary = ""
+                                    VideoSyncManager.clearStatus()
                                     syncMsg = "✓ 已关闭同步"
                                     return@Button
                                 }
@@ -2688,7 +2724,7 @@ fun SettingsScreen(
                         ) {
                             Text(if (VideoSyncManager.syncing) "同步中…" else "保存并同步")
                         }
-                        if (settings.videoSyncPath.isNotBlank()) {
+                        if (enabled) {
                             OutlinedButton(
                                 enabled = !VideoSyncManager.syncing,
                                 shape = RoundedCornerShape(999.dp),
@@ -2705,7 +2741,12 @@ fun SettingsScreen(
                                 shape = RoundedCornerShape(999.dp),
                                 onClick = {
                                     syncPath = ""
+                                    savedSyncPath = ""
                                     settings.videoSyncPath = ""
+                                    settings.videoSyncLastAt = 0L
+                                    settings.videoSyncLastCount = -1
+                                    settings.videoSyncLastSummary = ""
+                                    VideoSyncManager.clearStatus()
                                     syncMsg = "✓ 已关闭同步"
                                 }
                             ) { Text("关闭") }
