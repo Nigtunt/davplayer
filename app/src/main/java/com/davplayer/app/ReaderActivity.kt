@@ -149,8 +149,11 @@ fun ReaderScreen(
 
     LaunchedEffect(bookId) {
         try {
-            // 打开阅读器时以服务端 GET /books/{id} 的进度为准
-            serverPage = runCatching { client.book(bookId).readPage }.getOrDefault(startPage)
+            // 打开阅读器时以服务端 GET /books/{id} 的进度为准；已读完则从第 1 页重读
+            serverPage = runCatching {
+                val b = client.book(bookId)
+                if (b.readCompleted) 0 else b.readPage
+            }.getOrDefault(startPage)
             pages = client.bookPages(bookId)
             nextBook = runCatching { client.nextBook(bookId) }.getOrNull()
         } catch (e: Exception) {
@@ -213,6 +216,7 @@ private fun ReaderContent(
     var initialized by remember { mutableStateOf(false) }
     var lastWrittenPage by remember { mutableStateOf(startPage) }
     var showNextBookDialog by remember { mutableStateOf(false) }
+    var switchingBook by remember { mutableStateOf(false) }
 
     val pagerState = rememberPagerState(initialPage = currentPage.value) { pageCount }
     val listState = rememberLazyListState()
@@ -266,6 +270,20 @@ private fun ReaderContent(
                     runCatching { client.markReadProgress(bookId, page, page >= pageCount) }
                 }
             }
+        }
+    }
+
+    fun openNextBook(target: KomgaBook) {
+        if (switchingBook) return
+        switchingBook = true
+        scope.launch {
+            if (lastWrittenPage != pageCount) {
+                runCatching {
+                    client.markReadProgress(bookId, page = pageCount, completed = true)
+                    lastWrittenPage = pageCount
+                }
+            }
+            onOpenBook(target)
         }
     }
 
@@ -353,14 +371,26 @@ private fun ReaderContent(
             }
 
             // -------- 最后一页：同系列下一本提示条 --------
-            val isLastPage = currentPage.value >= pageCount - 1
-            if (isLastPage && nextBook != null && !controlsVisible.value) {
+            val atEndOfBook by remember(mode, pageCount) {
+                derivedStateOf {
+                    if (mode == ReadMode.VERTICAL) {
+                        !listState.canScrollForward && listState.layoutInfo.totalItemsCount > 0
+                    } else {
+                        currentPage.value >= pageCount - 1
+                    }
+                }
+            }
+            if (atEndOfBook && nextBook != null && !controlsVisible.value) {
                 Surface(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .navigationBarsPadding()
                         .padding(horizontal = 16.dp, vertical = 28.dp)
-                        .fillMaxWidth(),
+                        .fillMaxWidth()
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) { },
                     color = Color(0xE61C1C1E),
                     shape = RoundedCornerShape(16.dp)
                 ) {
@@ -384,13 +414,11 @@ private fun ReaderContent(
                         }
                         Spacer(Modifier.width(12.dp))
                         Button(
-                            onClick = {
-                                saveProgress(pageCount - 1)
-                                onOpenBook(nextBook)
-                            },
+                            enabled = !switchingBook,
+                            onClick = { openNextBook(nextBook) },
                             colors = ButtonDefaults.buttonColors(containerColor = DavTheme.Accent)
                         ) {
-                            Text("下一本", color = Color.White)
+                            Text(if (switchingBook) "切换中…" else "下一本", color = Color.White)
                         }
                     }
                 }
@@ -398,23 +426,26 @@ private fun ReaderContent(
 
             if (showNextBookDialog && nextBook != null) {
                 AlertDialog(
-                    onDismissRequest = { showNextBookDialog = false },
+                    onDismissRequest = { if (!switchingBook) showNextBookDialog = false },
                     title = { Text("已到最后一页") },
                     text = { Text("是否继续阅读同系列的下一本？\n\n${nextBook.title}") },
                     confirmButton = {
                         Button(
+                            enabled = !switchingBook,
                             onClick = {
                                 showNextBookDialog = false
-                                saveProgress(pageCount - 1)
-                                onOpenBook(nextBook)
+                                openNextBook(nextBook)
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = DavTheme.Accent)
                         ) {
-                            Text("继续阅读", color = Color.White)
+                            Text(if (switchingBook) "切换中…" else "继续阅读", color = Color.White)
                         }
                     },
                     dismissButton = {
-                        TextButton(onClick = { showNextBookDialog = false }) {
+                        TextButton(
+                            enabled = !switchingBook,
+                            onClick = { showNextBookDialog = false }
+                        ) {
                             Text("留在本页")
                         }
                     }
