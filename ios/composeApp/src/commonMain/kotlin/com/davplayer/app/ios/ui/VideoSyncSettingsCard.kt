@@ -45,8 +45,8 @@ fun VideoSyncSettingsCard() {
     var syncPath by remember { mutableStateOf(SourceStore.videoSyncPath) }
     var statusMsg by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
-    val previewTarget = remember(syncPath, SourceStore.sources) {
-        resolveVideoSyncTarget(syncPath, SourceStore.sources, SourceStore.sources.firstOrNull())
+    val previewTarget = remember(syncPath, SourceStore.sources, SourceStore.activeSourceId) {
+        resolveVideoSyncTarget(syncPath, SourceStore.sources, SourceStore.activeSource)
     }
     val enabled = SourceStore.videoSyncPath.isNotBlank()
     val syncing = VideoSyncManager.syncing
@@ -83,7 +83,7 @@ fun VideoSyncSettingsCard() {
         }
         Spacer(Modifier.height(3.dp))
         Text(
-            "填写挂载路径（如 /dav/local）自动复用第一个 WebDAV 源，也支持完整 URL",
+            "填写挂载路径（如 /dav/local）自动复用当前 WebDAV 源，也支持完整 URL",
             fontSize = 11.sp,
             color = Muted
         )

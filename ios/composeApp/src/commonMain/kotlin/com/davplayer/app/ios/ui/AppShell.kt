@@ -89,15 +89,13 @@ fun AppShell(
     onThemeChange: (String) -> Unit
 ) {
     var tab by remember { mutableStateOf(AppTab.Browse) }
-    var activeSourceId by remember { mutableStateOf<String?>(SourceStore.sources.firstOrNull()?.id) }
     var initialPath by remember { mutableStateOf<String?>(null) }
     var highlightHref by remember { mutableStateOf<String?>(null) }
     var komgaResume by remember { mutableStateOf<KomgaBook?>(null) }
     var komgaReaderOpen by remember { mutableStateOf(false) }
     var showPrivacy by remember { mutableStateOf(false) }
 
-    val activeSource = SourceStore.sourceById(activeSourceId ?: "")
-        ?: SourceStore.sources.firstOrNull()
+    val activeSource = SourceStore.activeSource
 
     LaunchedEffect(Unit) {
         if (SourceStore.videoSyncPath.isNotBlank()) {
@@ -106,7 +104,7 @@ fun AppShell(
     }
 
     val openSource: (DavSource, String?, String?) -> Unit = { source, path, href ->
-        activeSourceId = source.id
+        SourceStore.setActiveSource(source.id)
         initialPath = path
         highlightHref = href
         tab = AppTab.Browse

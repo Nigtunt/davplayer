@@ -41,6 +41,7 @@ data class PlayProgress(
  */
 object SourceStore {
     private const val KEY_SOURCES = "sources.v1"
+    private const val KEY_ACTIVE_SOURCE_ID = "activeSourceId"
     private const val KEY_HISTORY = "history.v1"
     private const val KEY_VIDEO_SYNC_PATH = "videoSyncPath"
     private const val KEY_VIDEO_SYNC_LAST_AT = "videoSyncLastAt"
@@ -50,6 +51,18 @@ object SourceStore {
 
     var sources: List<DavSource> by mutableStateOf(loadSources())
         private set
+
+    /** 当前选中的 WebDAV 源 id，持久化保存；为空或已失效时回退到第一个源 */
+    var activeSourceId: String? by mutableStateOf(
+        readSetting(KEY_ACTIVE_SOURCE_ID)?.takeIf { id ->
+            id.isNotBlank() && sources.any { it.id == id }
+        }
+    )
+        private set
+
+    /** 当前使用的 WebDAV 源；未选择时回退到第一个源 */
+    val activeSource: DavSource?
+        get() = sourceById(activeSourceId ?: "") ?: sources.firstOrNull()
 
     private var allHistory: List<PlayProgress> = loadHistory()
 
@@ -132,6 +145,12 @@ object SourceStore {
 
     fun sourceById(id: String): DavSource? = sources.firstOrNull { it.id == id }
 
+    fun setActiveSource(id: String) {
+        if (sources.none { it.id == id }) return
+        activeSourceId = id
+        writeSetting(KEY_ACTIVE_SOURCE_ID, id)
+    }
+
     fun addOrUpdate(source: DavSource) {
         val next = if (sources.any { it.id == source.id }) {
             sources.map { if (it.id == source.id) source else it }
@@ -140,11 +159,21 @@ object SourceStore {
         }
         sources = next
         writeSetting(KEY_SOURCES, next.joinToString("\n") { encodeSource(it) })
+        if (activeSourceId == null || next.none { it.id == activeSourceId }) {
+            val nextActive = next.firstOrNull { it.id == source.id }?.id ?: next.firstOrNull()?.id
+            activeSourceId = nextActive
+            writeSetting(KEY_ACTIVE_SOURCE_ID, nextActive.orEmpty())
+        }
     }
 
     fun remove(sourceId: String) {
         sources = sources.filterNot { it.id == sourceId }
         writeSetting(KEY_SOURCES, sources.joinToString("\n") { encodeSource(it) })
+        if (activeSourceId == null || sources.none { it.id == activeSourceId }) {
+            val nextActive = sources.firstOrNull()?.id
+            activeSourceId = nextActive
+            writeSetting(KEY_ACTIVE_SOURCE_ID, nextActive.orEmpty())
+        }
         persistHistory(allHistory.filterNot { it.sourceId == sourceId })
     }
 

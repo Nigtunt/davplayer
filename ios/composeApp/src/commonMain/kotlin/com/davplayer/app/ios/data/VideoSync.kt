@@ -558,7 +558,7 @@ object VideoSyncManager {
             val target = resolveVideoSyncTarget(
                 SourceStore.videoSyncPath,
                 SourceStore.sources,
-                SourceStore.sources.firstOrNull()
+                SourceStore.activeSource
             ) ?: return finishError("未配置视频同步目录或 WebDAV 源")
 
             val outcome = executeSyncWithRetry(
