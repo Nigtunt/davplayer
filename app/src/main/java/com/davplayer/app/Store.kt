@@ -196,6 +196,17 @@ class Settings(ctx: Context) {
     var themeMode: String
         get() = sp.getString("themeMode", "system") ?: "system"
         set(v) = sp.edit().putString("themeMode", v).apply()
+
+    // ---------- 视频进度 WebDAV 同步 ----------
+
+    /** 相对当前 WebDAV 源的挂载路径（如 /local）或完整 WebDAV URL */
+    var videoSyncPath: String
+        get() = sp.getString("videoSyncPath", "") ?: ""
+        set(v) = sp.edit().putString("videoSyncPath", v).apply()
+
+    var videoSyncLastAt: Long
+        get() = sp.getLong("videoSyncLastAt", 0L)
+        set(v) = sp.edit().putLong("videoSyncLastAt", v).apply()
 }
 
 data class HistoryItem(
@@ -203,8 +214,10 @@ data class HistoryItem(
     val title: String,
     val positionMs: Long,
     val durationMs: Long,
-    val updatedAt: Long
+    val updatedAt: Long,
+    val deletedAt: Long = 0L
 ) {
+    val isActive: Boolean get() = deletedAt == 0L || updatedAt > deletedAt
     val progress: Float
         get() = if (durationMs > 0) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
 }
@@ -221,7 +234,7 @@ class HistoryStore(private val ctx: Context) {
             .joinToString("") { "%02x".format(it) }
 
     @Synchronized
-    fun list(): List<HistoryItem> {
+    fun listAllIncludingDeleted(): List<HistoryItem> {
         if (!file.exists()) return emptyList()
         return runCatching {
             val arr = JSONArray(file.readText())
@@ -232,45 +245,103 @@ class HistoryStore(private val ctx: Context) {
                     title = o.optString("title"),
                     positionMs = o.optLong("positionMs"),
                     durationMs = o.optLong("durationMs"),
-                    updatedAt = o.optLong("updatedAt")
+                    updatedAt = o.optLong("updatedAt"),
+                    deletedAt = o.optLong("deletedAt", 0L)
                 )
-            }.sortedByDescending { it.updatedAt }
+            }
         }.getOrDefault(emptyList())
     }
 
-    fun get(href: String): HistoryItem? = list().firstOrNull { it.href == href }
+    @Synchronized
+    fun list(): List<HistoryItem> =
+        listAllIncludingDeleted()
+            .filter { it.isActive }
+            .sortedByDescending { it.updatedAt }
+
+    fun get(href: String): HistoryItem? {
+        val targetKey = canonicalVideoKey(href)
+        val active = list()
+        if (targetKey.isNotEmpty()) {
+            active.firstOrNull { canonicalVideoKey(it.href) == targetKey }?.let { return it }
+        }
+        return active.firstOrNull { it.href == href }
+    }
 
     @Synchronized
-    fun upsert(item: HistoryItem) {
-        val items = list().filterNot { it.href == item.href }.toMutableList()
-        items.add(item)
+    private fun writeAll(items: List<HistoryItem>) {
+        val now = System.currentTimeMillis()
+        val active = items
+            .filter { it.isActive }
+            .sortedByDescending { it.updatedAt }
+            .take(VIDEO_SYNC_MAX_ITEMS)
+        val tombstones = items
+            .filter { !it.isActive && now - it.deletedAt <= VIDEO_SYNC_TOMBSTONE_TTL_MS }
+            .sortedByDescending { it.deletedAt }
+            .take(VIDEO_SYNC_MAX_ITEMS)
         val arr = JSONArray()
-        items.sortedByDescending { it.updatedAt }.take(200).forEach { h ->
+        (active + tombstones).forEach { h ->
             arr.put(JSONObject().apply {
                 put("href", h.href)
                 put("title", h.title)
                 put("positionMs", h.positionMs)
                 put("durationMs", h.durationMs)
                 put("updatedAt", h.updatedAt)
+                if (h.deletedAt > 0L) put("deletedAt", h.deletedAt)
             })
         }
         file.writeText(arr.toString())
+    }
+
+    @Synchronized
+    fun upsert(item: HistoryItem) {
+        val key = canonicalVideoKey(item.href)
+        val others = listAllIncludingDeleted().filterNot {
+            it.href == item.href || (key.isNotEmpty() && canonicalVideoKey(it.href) == key)
+        }
+        writeAll(others + item.copy(deletedAt = 0L))
     }
 
     @Synchronized
     fun remove(href: String) {
-        val arr = JSONArray()
-        list().filterNot { it.href == href }.forEach { h ->
-            arr.put(JSONObject().apply {
-                put("href", h.href)
-                put("title", h.title)
-                put("positionMs", h.positionMs)
-                put("durationMs", h.durationMs)
-                put("updatedAt", h.updatedAt)
-            })
+        val key = canonicalVideoKey(href)
+        val all = listAllIncludingDeleted()
+        val existing = all.firstOrNull {
+            it.href == href || (key.isNotEmpty() && canonicalVideoKey(it.href) == key)
         }
-        file.writeText(arr.toString())
+        val others = all.filterNot {
+            it.href == href || (key.isNotEmpty() && canonicalVideoKey(it.href) == key)
+        }
+        val now = System.currentTimeMillis()
+        val tombstone = HistoryItem(
+            href = existing?.href ?: href,
+            title = existing?.title.orEmpty(),
+            positionMs = 0L,
+            durationMs = existing?.durationMs ?: 0L,
+            updatedAt = existing?.updatedAt ?: now,
+            deletedAt = maxOf(now, (existing?.updatedAt ?: 0L) + 1L)
+        )
+        writeAll(others + tombstone)
         coverFile(href).delete()
+    }
+
+    @Synchronized
+    fun applyMerged(records: List<SyncVideoRecord>) {
+        val existingByKey = listAllIncludingDeleted()
+            .associateBy { canonicalVideoKey(it.href) }
+        val converted = records.map { r ->
+            val key = r.key.ifBlank { canonicalVideoKey(r.href) }
+            val localHref = existingByKey[key]?.href
+            val resolvedHref = localHref ?: r.href.ifBlank { encodePathSegments(key) }
+            HistoryItem(
+                href = resolvedHref,
+                title = r.title,
+                positionMs = r.positionMs,
+                durationMs = r.durationMs,
+                updatedAt = r.updatedAt,
+                deletedAt = if (r.isActive) 0L else r.deletedAt
+            )
+        }
+        writeAll(converted)
     }
 }
 

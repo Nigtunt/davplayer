@@ -23,8 +23,11 @@ data class PlayProgress(
     val durationMs: Long,
     val updatedAt: Long,
     /** 本地缩略图路径（Swift 截帧后写入）；为空时用占位预览 */
-    val coverPath: String? = null
+    val coverPath: String? = null,
+    val deletedAt: Long = 0L
 ) {
+    val isActive: Boolean get() = deletedAt == 0L || updatedAt > deletedAt
+
     /** 0f..1f，未知时长时返回 0 */
     val fraction: Float
         get() = if (durationMs > 0L) {
@@ -39,13 +42,53 @@ data class PlayProgress(
 object SourceStore {
     private const val KEY_SOURCES = "sources.v1"
     private const val KEY_HISTORY = "history.v1"
-    private const val MAX_HISTORY = 60
+    private const val KEY_VIDEO_SYNC_PATH = "videoSyncPath"
+    private const val KEY_VIDEO_SYNC_LAST_AT = "videoSyncLastAt"
+    private const val MAX_HISTORY = 200
 
     var sources: List<DavSource> by mutableStateOf(loadSources())
         private set
 
-    var history: List<PlayProgress> by mutableStateOf(loadHistory())
+    private var allHistory: List<PlayProgress> = loadHistory()
+
+    var history: List<PlayProgress> by mutableStateOf(filterActive(allHistory))
         private set
+
+    /** 相对当前 WebDAV 源的挂载路径（如 /local）或完整 WebDAV URL */
+    var videoSyncPath: String by mutableStateOf(readSetting(KEY_VIDEO_SYNC_PATH).orEmpty())
+        private set
+
+    var videoSyncLastAt: Long by mutableStateOf(readSetting(KEY_VIDEO_SYNC_LAST_AT)?.toLongOrNull() ?: 0L)
+        private set
+
+    fun updateVideoSyncPath(path: String) {
+        val cleaned = path.trim()
+        videoSyncPath = cleaned
+        writeSetting(KEY_VIDEO_SYNC_PATH, cleaned)
+    }
+
+    fun updateVideoSyncLastAt(ts: Long) {
+        videoSyncLastAt = ts
+        writeSetting(KEY_VIDEO_SYNC_LAST_AT, ts.toString())
+    }
+
+    private fun filterActive(items: List<PlayProgress>): List<PlayProgress> =
+        items.filter { it.isActive }.sortedByDescending { it.updatedAt }
+
+    private fun persistHistory(items: List<PlayProgress>) {
+        val now = nowMillis()
+        val active = items
+            .filter { it.isActive }
+            .sortedByDescending { it.updatedAt }
+            .take(MAX_HISTORY)
+        val tombstones = items
+            .filter { !it.isActive && now - it.deletedAt <= VIDEO_SYNC_TOMBSTONE_TTL_MS }
+            .sortedByDescending { it.deletedAt }
+            .take(MAX_HISTORY)
+        allHistory = active + tombstones
+        history = active
+        writeSetting(KEY_HISTORY, allHistory.joinToString("\n") { encodeProgress(it) })
+    }
 
     /** system | light | dark */
     var themeMode: String by mutableStateOf(
@@ -75,9 +118,8 @@ object SourceStore {
 
     fun remove(sourceId: String) {
         sources = sources.filterNot { it.id == sourceId }
-        history = history.filterNot { it.sourceId == sourceId }
         writeSetting(KEY_SOURCES, sources.joinToString("\n") { encodeSource(it) })
-        writeSetting(KEY_HISTORY, history.joinToString("\n") { encodeProgress(it) })
+        persistHistory(allHistory.filterNot { it.sourceId == sourceId })
     }
 
     fun record(
@@ -88,7 +130,11 @@ object SourceStore {
         durationMs: Long,
         coverPath: String? = null
     ) {
-        val previous = history.firstOrNull { it.sourceId == sourceId && it.path == path }
+        val key = canonicalVideoKey(path)
+        val previous = allHistory.firstOrNull {
+            (it.sourceId == sourceId && it.path == path) ||
+                (key.isNotEmpty() && canonicalVideoKey(it.path) == key)
+        }
         val item = PlayProgress(
             sourceId = sourceId,
             path = path,
@@ -96,17 +142,97 @@ object SourceStore {
             positionMs = positionMs.coerceAtLeast(0L),
             durationMs = durationMs.coerceAtLeast(0L),
             updatedAt = nowMillis(),
-            coverPath = coverPath ?: previous?.coverPath
+            coverPath = coverPath ?: previous?.coverPath,
+            deletedAt = 0L
         )
-        val next = (listOf(item) + history.filterNot { it.sourceId == sourceId && it.path == path })
-            .sortedByDescending { it.updatedAt }
-            .take(MAX_HISTORY)
-        history = next
-        writeSetting(KEY_HISTORY, next.joinToString("\n") { encodeProgress(it) })
+        val others = allHistory.filterNot {
+            (it.sourceId == sourceId && it.path == path) ||
+                (key.isNotEmpty() && canonicalVideoKey(it.path) == key)
+        }
+        persistHistory(listOf(item) + others)
     }
 
-    fun progressFor(sourceId: String, path: String): PlayProgress? =
-        history.firstOrNull { it.sourceId == sourceId && it.path == path }
+    fun removeHistory(path: String) {
+        val key = canonicalVideoKey(path)
+        val existing = allHistory.firstOrNull {
+            it.path == path || (key.isNotEmpty() && canonicalVideoKey(it.path) == key)
+        }
+        val others = allHistory.filterNot {
+            it.path == path || (key.isNotEmpty() && canonicalVideoKey(it.path) == key)
+        }
+        val now = nowMillis()
+        val tombstone = PlayProgress(
+            sourceId = existing?.sourceId.orEmpty(),
+            path = existing?.path ?: path,
+            name = existing?.name.orEmpty(),
+            positionMs = 0L,
+            durationMs = existing?.durationMs ?: 0L,
+            updatedAt = existing?.updatedAt ?: now,
+            coverPath = null,
+            deletedAt = maxOf(now, (existing?.updatedAt ?: 0L) + 1L)
+        )
+        persistHistory(others + tombstone)
+    }
+
+    fun progressFor(sourceId: String, path: String): PlayProgress? {
+        val key = canonicalVideoKey(path)
+        if (key.isNotEmpty()) {
+            history.firstOrNull { it.sourceId == sourceId && canonicalVideoKey(it.path) == key }
+                ?.let { return it }
+            history.firstOrNull { canonicalVideoKey(it.path) == key }
+                ?.let { return it }
+        }
+        return history.firstOrNull { it.sourceId == sourceId && it.path == path }
+    }
+
+    fun allRecordsForSync(): List<SyncVideoRecord> = allHistory.mapNotNull { p ->
+        val key = canonicalVideoKey(p.path)
+        if (key.isEmpty()) return@mapNotNull null
+        SyncVideoRecord(
+            key = key,
+            href = p.path,
+            title = p.name,
+            positionMs = p.positionMs,
+            durationMs = p.durationMs,
+            updatedAt = p.updatedAt,
+            deletedAt = p.deletedAt
+        )
+    }
+
+    fun applySyncedRecords(records: List<SyncVideoRecord>) {
+        val existingByKey = allHistory.associateBy { canonicalVideoKey(it.path) }
+        val converted = records.map { r ->
+            val key = r.key.ifBlank { canonicalVideoKey(r.href) }
+            val existing = existingByKey[key]
+            val resolvedPath = existing?.path ?: r.href.ifBlank { encodePathSegments(key) }
+            val resolvedSourceId = existing?.sourceId?.takeIf { it.isNotBlank() && sourceById(it) != null }
+                ?: matchBestSourceId(key)
+            PlayProgress(
+                sourceId = resolvedSourceId,
+                path = resolvedPath,
+                name = r.title,
+                positionMs = r.positionMs,
+                durationMs = r.durationMs,
+                updatedAt = r.updatedAt,
+                coverPath = existing?.coverPath,
+                deletedAt = if (r.isActive) 0L else r.deletedAt
+            )
+        }
+        persistHistory(converted)
+    }
+
+    private fun matchBestSourceId(canonicalKey: String): String {
+        val matched = sources
+            .map { s ->
+                val rootKey = canonicalVideoKey(sourceRootPathOf(s.url))
+                s to rootKey
+            }
+            .filter { (_, rootKey) ->
+                rootKey.isNotEmpty() && (canonicalKey == rootKey || canonicalKey.startsWith("$rootKey/") || rootKey == "/")
+            }
+            .maxByOrNull { (_, rootKey) -> rootKey.length }
+        return matched?.first?.id ?: sources.firstOrNull()?.id.orEmpty()
+    }
 
     /** 上次浏览目录（按源隔离） */
     fun lastPath(sourceId: String): String? =
@@ -138,7 +264,8 @@ object SourceStore {
         p.positionMs.toString(),
         p.durationMs.toString(),
         p.updatedAt.toString(),
-        p.coverPath.orEmpty()
+        p.coverPath.orEmpty(),
+        p.deletedAt.toString()
     ).joinToString("\t") { percentEncode(it) }
 
     private fun loadSources(): List<DavSource> {
@@ -165,7 +292,8 @@ object SourceStore {
                 durationMs = f[4].toLongOrNull() ?: 0L,
                 updatedAt = f[5].toLongOrNull() ?: 0L,
                 // 旧版封面可能截在错误时间点，只保留新版生成的封面
-                coverPath = f.getOrNull(6)?.takeIf { it.isNotBlank() && it.endsWith("-v2.jpg") }
+                coverPath = f.getOrNull(6)?.takeIf { it.isNotBlank() && it.endsWith("-v2.jpg") },
+                deletedAt = f.getOrNull(7)?.toLongOrNull() ?: 0L
             )
         }.sortedByDescending { it.updatedAt }.toList()
     }

@@ -19,6 +19,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.davplayer.app.ios.data.AppLog
+import com.davplayer.app.ios.data.VideoSyncManager
 import com.davplayer.app.ios.player.PlayerBridge
 import com.davplayer.app.ios.player.PlayerFrame
 import com.davplayer.app.ios.player.SubtitleOption
@@ -93,6 +94,7 @@ fun InlinePlayerHost(
     DisposableEffect(url) {
         onDispose {
             PlayerBridge.inlinePresenter?.hide()
+            VideoSyncManager.syncInBackground(immediate = true)
         }
     }
 }

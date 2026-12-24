@@ -702,6 +702,7 @@ class VideoDetailActivity : ComponentActivity() {
                 updatedAt = System.currentTimeMillis()
             )
         )
+        VideoSyncManager.syncInBackground(this, immediate = true)
     }
 
     override fun onPause() {

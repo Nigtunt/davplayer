@@ -29,10 +29,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.MenuBook
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -59,6 +61,7 @@ import com.davplayer.app.ios.data.KomgaImage
 import com.davplayer.app.ios.data.KomgaImages
 import com.davplayer.app.ios.data.PlayProgress
 import com.davplayer.app.ios.data.SourceStore
+import com.davplayer.app.ios.data.VideoSyncManager
 import com.davplayer.app.ios.theme.Bg
 import com.davplayer.app.ios.theme.Brand
 import com.davplayer.app.ios.theme.Danger
@@ -95,6 +98,12 @@ fun AppShell(
 
     val activeSource = SourceStore.sourceById(activeSourceId ?: "")
         ?: SourceStore.sources.firstOrNull()
+
+    LaunchedEffect(Unit) {
+        if (SourceStore.videoSyncPath.isNotBlank()) {
+            VideoSyncManager.syncInBackground(immediate = true)
+        }
+    }
 
     val openSource: (DavSource, String?, String?) -> Unit = { source, path, href ->
         activeSourceId = source.id
@@ -359,6 +368,8 @@ private fun SettingsTab(
             },
             footer = {
                 Column {
+                    VideoSyncSettingsCard()
+                    Spacer(Modifier.height(12.dp))
                     KomgaSettingsCard()
                     Spacer(Modifier.height(12.dp))
                     ImageCacheCard()
@@ -471,6 +482,7 @@ private fun HistoryTab(
 ) {
     val history = SourceStore.history
     var segment by remember { mutableStateOf(0) }
+    val syncScope = rememberCoroutineScope()
     val config = ComicStore.config
     val client = remember(config) {
         if (config.isConfigured) KomgaClient(config.url, config.email, config.pass) else null
@@ -478,6 +490,12 @@ private fun HistoryTab(
     var comics by remember(client) { mutableStateOf<List<KomgaBook>?>(null) }
     var comicError by remember(client) { mutableStateOf<String?>(null) }
     var comicReload by remember(client) { mutableStateOf(0) }
+
+    LaunchedEffect(segment) {
+        if (segment == 0 && SourceStore.videoSyncPath.isNotBlank()) {
+            VideoSyncManager.syncInBackground(immediate = true)
+        }
+    }
 
     LaunchedEffect(client, segment, comicReload) {
         if (segment == 1 && client != null) {
@@ -496,8 +514,41 @@ private fun HistoryTab(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             item {
-                Text("历史", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = TextMain)
-                Text("视频播放与漫画阅读记录", fontSize = 11.sp, color = Muted)
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("历史", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = TextMain)
+                        val sub = if (segment == 0 && SourceStore.videoSyncPath.isNotBlank()) {
+                            when {
+                                VideoSyncManager.syncing -> "正在同步视频进度…"
+                                VideoSyncManager.lastError != null -> "同步失败：${VideoSyncManager.lastError}"
+                                else -> "视频进度已开启 WebDAV 同步"
+                            }
+                        } else {
+                            "视频播放与漫画阅读记录"
+                        }
+                        Text(
+                            sub,
+                            fontSize = 11.sp,
+                            color = if (segment == 0 && VideoSyncManager.lastError != null && !VideoSyncManager.syncing)
+                                Danger else Muted
+                        )
+                    }
+                    if (segment == 0 && SourceStore.videoSyncPath.isNotBlank()) {
+                        IconButton(
+                            enabled = !VideoSyncManager.syncing,
+                            onClick = { syncScope.launch { VideoSyncManager.syncNow() } }
+                        ) {
+                            if (VideoSyncManager.syncing) {
+                                CircularProgressIndicator(Modifier.size(18.dp), color = Brand, strokeWidth = 2.dp)
+                            } else {
+                                Icon(Icons.Filled.Refresh, contentDescription = "同步视频进度", tint = Brand)
+                            }
+                        }
+                    }
+                }
                 Spacer(Modifier.height(12.dp))
                 Row(
                     Modifier.fillMaxWidth().clip(RoundedCornerShape(50)).background(SurfaceHigh).padding(3.dp)

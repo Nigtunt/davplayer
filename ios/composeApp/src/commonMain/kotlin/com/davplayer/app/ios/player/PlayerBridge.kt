@@ -5,6 +5,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.davplayer.app.ios.data.AppLog
 import com.davplayer.app.ios.data.SourceStore
+import com.davplayer.app.ios.data.VideoSyncManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -159,6 +160,7 @@ object PlayerBridge {
             durationMs = durationMs,
             coverPath = coverPath
         )
+        VideoSyncManager.syncInBackground(immediate = false)
     }
 
     fun present(

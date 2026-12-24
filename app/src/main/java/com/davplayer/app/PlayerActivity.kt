@@ -199,12 +199,13 @@ class PlayerActivity : ComponentActivity() {
                         }
                     },
                     onBack = { finish() },
-                    saveHistory = {
+                    saveHistory = { immediate ->
                         val dur = exo.duration
                         if (dur > 0) {
                             var pos = exo.currentPosition
                             if (dur - pos < 8000) pos = 0 // 快播完则下次从头开始
                             store.upsert(HistoryItem(href, title, pos, dur, System.currentTimeMillis()))
+                            VideoSyncManager.syncInBackground(this, immediate = immediate)
                         }
                     },
                     ensureCover = {
@@ -291,7 +292,7 @@ fun PlayerScreen(
     canRetry: Boolean = true,
     onOpenExternal: () -> Unit = {},
     onBack: () -> Unit,
-    saveHistory: () -> Unit,
+    saveHistory: (immediate: Boolean) -> Unit,
     ensureCover: suspend () -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -391,7 +392,7 @@ fun PlayerScreen(
         player.addListener(listener)
         onDispose {
             player.removeListener(listener)
-            saveHistory()
+            saveHistory(true)
         }
     }
 
@@ -405,7 +406,7 @@ fun PlayerScreen(
     LaunchedEffect(Unit) {
         while (true) {
             delay(5000)
-            if (player.isPlaying) saveHistory()
+            if (player.isPlaying) saveHistory(false)
         }
     }
     LaunchedEffect(controlsVisible.value, isPlaying.value) {
