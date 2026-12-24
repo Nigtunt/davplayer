@@ -102,7 +102,17 @@ class ReaderActivity : ComponentActivity() {
                     title = title,
                     seriesTitle = seriesTitle,
                     startPage = startPage,
-                    onBack = { closeReader() }
+                    onBack = { closeReader() },
+                    onOpenBook = { next ->
+                        startReader(
+                            this@ReaderActivity,
+                            bookId = next.id,
+                            title = next.title,
+                            page = if (next.readCompleted) 0 else next.readPage,
+                            seriesTitle = seriesTitle.ifBlank { next.seriesTitle }
+                        )
+                        finish()
+                    }
                 )
             }
         }
@@ -129,10 +139,12 @@ fun ReaderScreen(
     title: String,
     seriesTitle: String,
     startPage: Int,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onOpenBook: (KomgaBook) -> Unit = {}
 ) {
     var pages by remember { mutableStateOf<List<KomgaPage>?>(null) }
     var serverPage by remember(bookId) { mutableStateOf(startPage) }
+    var nextBook by remember(bookId) { mutableStateOf<KomgaBook?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(bookId) {
@@ -140,6 +152,7 @@ fun ReaderScreen(
             // 打开阅读器时以服务端 GET /books/{id} 的进度为准
             serverPage = runCatching { client.book(bookId).readPage }.getOrDefault(startPage)
             pages = client.bookPages(bookId)
+            nextBook = runCatching { client.nextBook(bookId) }.getOrNull()
         } catch (e: Exception) {
             error = e.message
         }
@@ -167,7 +180,9 @@ fun ReaderScreen(
                 seriesTitle = seriesTitle,
                 pages = pages!!,
                 startPage = serverPage,
-                onBack = onBack
+                nextBook = nextBook,
+                onBack = onBack,
+                onOpenBook = onOpenBook
             )
         }
     }
@@ -181,7 +196,9 @@ private fun ReaderContent(
     seriesTitle: String,
     pages: List<KomgaPage>,
     startPage: Int,
-    onBack: () -> Unit
+    nextBook: KomgaBook?,
+    onBack: () -> Unit,
+    onOpenBook: (KomgaBook) -> Unit
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -195,6 +212,7 @@ private fun ReaderContent(
     var sliderDrag by remember { mutableStateOf<Float?>(null) }
     var initialized by remember { mutableStateOf(false) }
     var lastWrittenPage by remember { mutableStateOf(startPage) }
+    var showNextBookDialog by remember { mutableStateOf(false) }
 
     val pagerState = rememberPagerState(initialPage = currentPage.value) { pageCount }
     val listState = rememberLazyListState()
@@ -300,30 +318,107 @@ private fun ReaderContent(
                             when (zone) {
                                 0 -> {
                                     val target = if (mode == ReadMode.RTL) pagerState.currentPage + 1 else pagerState.currentPage - 1
-                                    if (target in 0 until pageCount) scope.launch { pagerState.animateScrollToPage(target) }
-                                    else controlsVisible.value = !controlsVisible.value
+                                    when {
+                                        target in 0 until pageCount -> scope.launch { pagerState.animateScrollToPage(target) }
+                                        target >= pageCount && nextBook != null -> showNextBookDialog = true
+                                        else -> controlsVisible.value = !controlsVisible.value
+                                    }
                                 }
                                 2 -> {
                                     val target = if (mode == ReadMode.RTL) pagerState.currentPage - 1 else pagerState.currentPage + 1
-                                    if (target in 0 until pageCount) scope.launch { pagerState.animateScrollToPage(target) }
-                                    else controlsVisible.value = !controlsVisible.value
+                                    when {
+                                        target in 0 until pageCount -> scope.launch { pagerState.animateScrollToPage(target) }
+                                        target >= pageCount && nextBook != null -> showNextBookDialog = true
+                                        else -> controlsVisible.value = !controlsVisible.value
+                                    }
                                 }
                                 else -> controlsVisible.value = !controlsVisible.value
                             }
                         }
                     )
                 }
-                // 预取下一页
+                // 预取后 2 页
                 LaunchedEffect(currentPage.value) {
-                    val next = currentPage.value + 1
-                    if (next < pageCount) {
-                        imageLoader.enqueue(
-                            ImageRequest.Builder(ctx)
-                                .data(SecureImage(client.pageUrl(bookId, pages[next].number)))
-                                .build()
-                        )
+                    for (offset in 1..2) {
+                        val next = currentPage.value + offset
+                        if (next < pageCount) {
+                            imageLoader.enqueue(
+                                ImageRequest.Builder(ctx)
+                                    .data(SecureImage(client.pageUrl(bookId, pages[next].number)))
+                                    .build()
+                            )
+                        }
                     }
                 }
+            }
+
+            // -------- 最后一页：同系列下一本提示条 --------
+            val isLastPage = currentPage.value >= pageCount - 1
+            if (isLastPage && nextBook != null && !controlsVisible.value) {
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 28.dp)
+                        .fillMaxWidth(),
+                    color = Color(0xE61C1C1E),
+                    shape = RoundedCornerShape(16.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "已读完本话",
+                                color = Color.White.copy(alpha = 0.7f),
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                            Text(
+                                nextBook.title,
+                                color = Color.White,
+                                style = MaterialTheme.typography.bodyMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Button(
+                            onClick = {
+                                saveProgress(pageCount - 1)
+                                onOpenBook(nextBook)
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = DavTheme.Accent)
+                        ) {
+                            Text("下一本", color = Color.White)
+                        }
+                    }
+                }
+            }
+
+            if (showNextBookDialog && nextBook != null) {
+                AlertDialog(
+                    onDismissRequest = { showNextBookDialog = false },
+                    title = { Text("已到最后一页") },
+                    text = { Text("是否继续阅读同系列的下一本？\n\n${nextBook.title}") },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                showNextBookDialog = false
+                                saveProgress(pageCount - 1)
+                                onOpenBook(nextBook)
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = DavTheme.Accent)
+                        ) {
+                            Text("继续阅读", color = Color.White)
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showNextBookDialog = false }) {
+                            Text("留在本页")
+                        }
+                    }
+                )
             }
 
             // -------- 滑动中的页数提示 --------

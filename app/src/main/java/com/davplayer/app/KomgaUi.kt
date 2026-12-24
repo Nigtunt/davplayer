@@ -17,10 +17,13 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Folder
@@ -28,6 +31,7 @@ import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.RemoveCircleOutline
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -40,6 +44,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -159,6 +164,7 @@ class KomgaSeriesListState {
     var page = 0
     var isLast = false
     var searchQuery by mutableStateOf("")
+    var readStatusFilter by mutableStateOf<String?>(null) // null / UNREAD / IN_PROGRESS / READ
     var sort by mutableStateOf(
         KomgaSortState(
             KomgaSeriesSort.Updated.field,
@@ -758,7 +764,8 @@ private fun KomgaSeriesList(
                     page = p,
                     libraryId = libraryId,
                     search = state.searchQuery.ifBlank { null },
-                    sort = state.sort.query
+                    sort = state.sort.query,
+                    readStatus = state.readStatusFilter?.let { listOf(it) }
                 )
                 if (version != loadVersion) return@launch
                 state.items = if (reset) r.items else state.items + r.items
@@ -801,11 +808,34 @@ private fun KomgaSeriesList(
                 value = search,
                 onValueChange = { search = it },
                 placeholder = { Text("搜索系列…") },
+                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                 singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = {
+                    state.searchQuery = search.trim()
+                    state.page = 0
+                    load(reset = true)
+                }),
                 shape = RoundedCornerShape(24.dp),
                 modifier = Modifier.weight(1f),
                 trailingIcon = {
-                    TextButton(onClick = { state.searchQuery = search; load(reset = true) }) { Text("搜索") }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (search.isNotEmpty()) {
+                            IconButton(onClick = {
+                                search = ""
+                                state.searchQuery = ""
+                                state.page = 0
+                                load(reset = true)
+                            }) {
+                                Icon(Icons.Filled.Close, contentDescription = "清空")
+                            }
+                        }
+                        TextButton(onClick = {
+                            state.searchQuery = search.trim()
+                            state.page = 0
+                            load(reset = true)
+                        }) { Text("搜索") }
+                    }
                 }
             )
             Spacer(Modifier.width(8.dp))
@@ -827,6 +857,36 @@ private fun KomgaSeriesList(
             }
         }
 
+        // 阅读状态筛选胶囊
+        val statusOptions = listOf(
+            null to "全部",
+            "UNREAD" to "未读",
+            "IN_PROGRESS" to "在读",
+            "READ" to "已读"
+        )
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            statusOptions.forEach { (value, label) ->
+                FilterChip(
+                    selected = state.readStatusFilter == value,
+                    onClick = {
+                        if (state.readStatusFilter != value) {
+                            state.readStatusFilter = value
+                            state.page = 0
+                            load(reset = true)
+                        }
+                    },
+                    label = { Text(label, fontSize = 13.sp) }
+                )
+            }
+        }
+
         if (state.items.isEmpty() && loading) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
         } else if (state.items.isEmpty() && error != null) {
@@ -835,6 +895,22 @@ private fun KomgaSeriesList(
                     Text("加载失败：$error", color = MaterialTheme.colorScheme.error)
                     Spacer(Modifier.height(12.dp))
                     Button(onClick = { load(reset = true) }) { Text("重试") }
+                }
+            }
+        } else if (state.items.isEmpty() && state.loaded) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("未找到匹配的系列", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (state.searchQuery.isNotBlank() || state.readStatusFilter != null) {
+                        Spacer(Modifier.height(12.dp))
+                        TextButton(onClick = {
+                            search = ""
+                            state.searchQuery = ""
+                            state.readStatusFilter = null
+                            state.page = 0
+                            load(reset = true)
+                        }) { Text("重置筛选") }
+                    }
                 }
             }
         } else {

@@ -85,6 +85,15 @@ class KomgaClient(baseUrl: String, email: String, pass: String) {
         }
     }
 
+    private suspend fun getJsonOrNull(path: String): String? = withContext(Dispatchers.IO) {
+        AppLog.log("Komga", "GET $base$path")
+        http.newCall(Request.Builder().url("$base$path").build()).execute().use { r ->
+            if (r.code == 404) return@withContext null
+            if (r.code !in 200..299) throw IOException("Komga 请求失败: HTTP ${r.code}")
+            r.body?.string()
+        }
+    }
+
     private suspend fun postJson(path: String, body: String): String = withContext(Dispatchers.IO) {
         val requestBody = body.toRequestBody("application/json; charset=utf-8".toMediaType())
         http.newCall(Request.Builder().url("$base$path").post(requestBody).build()).execute().use { r ->
@@ -110,11 +119,15 @@ class KomgaClient(baseUrl: String, email: String, pass: String) {
         size: Int = 30,
         libraryId: String? = null,
         search: String? = null,
-        sort: String = "metadata.titleSort,asc"
+        sort: String = "metadata.titleSort,asc",
+        readStatus: List<String>? = null
     ): PagedResult<KomgaSeries> {
         val q = StringBuilder("/api/v1/series?page=$page&size=$size&sort=$sort")
         if (!libraryId.isNullOrBlank()) q.append("&library_id=").append(libraryId)
         if (!search.isNullOrBlank()) q.append("&search=").append(URLEncoder.encode(search, "UTF-8"))
+        readStatus?.forEach { status ->
+            if (status.isNotBlank()) q.append("&read_status=").append(URLEncoder.encode(status, "UTF-8"))
+        }
         return parseSeriesPage(getJson(q.toString()))
     }
 
@@ -146,6 +159,18 @@ class KomgaClient(baseUrl: String, email: String, pass: String) {
     /** 服务端当前进度：GET /api/v1/books/{bookId} 的 BookDto.readProgress */
     suspend fun book(bookId: String): KomgaBook =
         parseBook(JSONObject(getJson("/api/v1/books/$bookId")))
+
+    /** 同一系列的下一本（无则返回 null） */
+    suspend fun nextBook(bookId: String): KomgaBook? =
+        getJsonOrNull("/api/v1/books/$bookId/next")?.takeIf { it.isNotBlank() }?.let {
+            parseBook(JSONObject(it))
+        }
+
+    /** 同一系列的上一本（无则返回 null） */
+    suspend fun previousBook(bookId: String): KomgaBook? =
+        getJsonOrNull("/api/v1/books/$bookId/previous")?.takeIf { it.isNotBlank() }?.let {
+            parseBook(JSONObject(it))
+        }
 
     /** 历史页：官方 POST /api/v1/books/list 过滤 IN_PROGRESS / READ */
     suspend fun readBooks(size: Int = 200): List<KomgaBook> {
