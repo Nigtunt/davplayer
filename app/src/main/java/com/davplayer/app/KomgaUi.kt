@@ -183,6 +183,7 @@ class KomgaSeriesListState {
 class KomgaGlobalSearchState {
     var query by mutableStateOf("")
     var submittedQuery by mutableStateOf("")
+    var submittedStatus by mutableStateOf<String?>(null)
     var statusFilter by mutableStateOf<String?>(null) // null / UNREAD / IN_PROGRESS / READ
     var tab by mutableStateOf(0) // 0=全部 1=系列 2=漫画
     var seriesResults by mutableStateOf<List<KomgaSeries>>(emptyList())
@@ -197,7 +198,7 @@ class KomgaGlobalSearchState {
     var bookError by mutableStateOf<String?>(null)
     var searched by mutableStateOf(false)
     var reqVersion = 0
-    val listState = LazyListState()
+    val tabListStates = List(3) { LazyListState() }
 }
 
 sealed interface KomgaRoute {
@@ -326,6 +327,28 @@ private fun KomgaGlobalSearch(
     var loading by remember { mutableStateOf(false) }
     var loadingMoreSeries by remember { mutableStateOf(false) }
     var loadingMoreBooks by remember { mutableStateOf(false) }
+    var openedBookRef by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+    // 从阅读器返回时刷新已打开书籍（及同系列连读的后续书籍）阅读进度
+    OnResume {
+        val ref = openedBookRef ?: return@OnResume
+        openedBookRef = null
+        val (bookId, seriesId) = ref
+        val version = state.reqVersion
+        scope.launch {
+            val updatedById = if (seriesId.isNotBlank()) {
+                runCatching { client.seriesBooks(seriesId).associateBy { it.id } }.getOrNull()
+            } else {
+                null
+            }
+            val map = updatedById ?: runCatching {
+                val b = client.book(bookId)
+                mapOf(b.id to b)
+            }.getOrNull() ?: return@launch
+            if (version != state.reqVersion) return@launch
+            state.bookResults = state.bookResults.map { old -> map[old.id] ?: old }
+        }
+    }
 
     fun executeSearch(q: String = state.query.trim(), status: String? = state.statusFilter) {
         if (q.isBlank() && status == null) {
@@ -334,6 +357,7 @@ private fun KomgaGlobalSearch(
             loadingMoreSeries = false
             loadingMoreBooks = false
             state.submittedQuery = ""
+            state.submittedStatus = null
             state.seriesResults = emptyList()
             state.seriesTotal = 0L
             state.seriesPage = 0
@@ -348,13 +372,9 @@ private fun KomgaGlobalSearch(
             return
         }
         val version = ++state.reqVersion
-        state.submittedQuery = q
         loading = true
         loadingMoreSeries = false
         loadingMoreBooks = false
-        state.seriesError = null
-        state.bookError = null
-        state.searched = true
         scope.launch {
             try {
                 val readStatus = status?.let { listOf(it) }
@@ -382,8 +402,11 @@ private fun KomgaGlobalSearch(
                     sDeferred.await() to bDeferred.await()
                 }
                 if (version != state.reqVersion) return@launch
+                state.submittedQuery = q
+                state.submittedStatus = status
+                state.searched = true
                 sResult.onSuccess { r ->
-                    state.seriesResults = r.items
+                    state.seriesResults = r.items.distinctBy { it.id }
                     state.seriesTotal = r.totalElements
                     state.seriesPage = 1
                     state.seriesIsLast = r.isLast
@@ -396,7 +419,7 @@ private fun KomgaGlobalSearch(
                     state.seriesError = e.message ?: "系列搜索失败"
                 }
                 bResult.onSuccess { r ->
-                    state.bookResults = r.items
+                    state.bookResults = r.items.distinctBy { it.id }
                     state.bookTotal = r.totalElements
                     state.bookPage = 1
                     state.bookIsLast = r.isLast
@@ -408,6 +431,7 @@ private fun KomgaGlobalSearch(
                     state.bookIsLast = true
                     state.bookError = e.message ?: "漫画搜索失败"
                 }
+                state.tabListStates.forEach { it.scrollToItem(0) }
             } finally {
                 if (version == state.reqVersion) loading = false
             }
@@ -419,7 +443,7 @@ private fun KomgaGlobalSearch(
         val version = state.reqVersion
         val nextPage = state.seriesPage
         val q = state.submittedQuery
-        val readStatus = state.statusFilter?.let { listOf(it) }
+        val readStatus = state.submittedStatus?.let { listOf(it) }
         loadingMoreSeries = true
         scope.launch {
             try {
@@ -430,7 +454,7 @@ private fun KomgaGlobalSearch(
                     readStatus = readStatus
                 )
                 if (version != state.reqVersion) return@launch
-                state.seriesResults = state.seriesResults + r.items
+                state.seriesResults = (state.seriesResults + r.items).distinctBy { it.id }
                 state.seriesTotal = r.totalElements
                 state.seriesPage = nextPage + 1
                 state.seriesIsLast = r.isLast
@@ -448,7 +472,7 @@ private fun KomgaGlobalSearch(
         val version = state.reqVersion
         val nextPage = state.bookPage
         val q = state.submittedQuery
-        val readStatus = state.statusFilter?.let { listOf(it) }
+        val readStatus = state.submittedStatus?.let { listOf(it) }
         loadingMoreBooks = true
         scope.launch {
             try {
@@ -459,7 +483,7 @@ private fun KomgaGlobalSearch(
                     readStatus = readStatus
                 )
                 if (version != state.reqVersion) return@launch
-                state.bookResults = state.bookResults + r.items
+                state.bookResults = (state.bookResults + r.items).distinctBy { it.id }
                 state.bookTotal = r.totalElements
                 state.bookPage = nextPage + 1
                 state.bookIsLast = r.isLast
@@ -490,9 +514,7 @@ private fun KomgaGlobalSearch(
                     if (state.query.isNotEmpty()) {
                         IconButton(onClick = {
                             state.query = ""
-                            if (state.statusFilter == null) {
-                                executeSearch(q = "", status = null)
-                            }
+                            executeSearch(q = "", status = state.statusFilter)
                         }) {
                             Icon(Icons.Filled.Close, contentDescription = "清空")
                         }
@@ -569,7 +591,7 @@ private fun KomgaGlobalSearch(
                         color = MaterialTheme.colorScheme.error
                     )
                     Spacer(Modifier.height(12.dp))
-                    Button(onClick = { executeSearch(q = state.submittedQuery) }) { Text("重试") }
+                    Button(onClick = { executeSearch(q = state.submittedQuery, status = state.submittedStatus) }) { Text("重试") }
                 }
             }
             !state.searched -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -579,7 +601,7 @@ private fun KomgaGlobalSearch(
                 Text("未找到匹配内容", color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             else -> LazyColumn(
-                state = state.listState,
+                state = state.tabListStates[state.tab.coerceIn(0, 2)],
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.fillMaxSize()
@@ -652,7 +674,7 @@ private fun KomgaGlobalSearch(
                                     modifier = Modifier.weight(1f)
                                 )
                                 TextButton(onClick = {
-                                    if (state.seriesResults.isEmpty()) executeSearch(q = state.submittedQuery)
+                                    if (state.seriesResults.isEmpty()) executeSearch(q = state.submittedQuery, status = state.submittedStatus)
                                     else loadMoreSeries()
                                 }) { Text("重试") }
                             }
@@ -688,6 +710,7 @@ private fun KomgaGlobalSearch(
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(12.dp))
                                 .clickable {
+                                    openedBookRef = b.id to b.seriesId
                                     startReader(
                                         ctx,
                                         bookId = b.id,
@@ -763,7 +786,7 @@ private fun KomgaGlobalSearch(
                                     modifier = Modifier.weight(1f)
                                 )
                                 TextButton(onClick = {
-                                    if (state.bookResults.isEmpty()) executeSearch(q = state.submittedQuery)
+                                    if (state.bookResults.isEmpty()) executeSearch(q = state.submittedQuery, status = state.submittedStatus)
                                     else loadMoreBooks()
                                 }) { Text("重试") }
                             }
@@ -1259,6 +1282,8 @@ private fun KomgaSeriesList(
     onOpenSeries: (String, String) -> Unit
 ) {
     var loading by remember { mutableStateOf(!state.loaded) }
+    var resetting by remember { mutableStateOf(false) }
+    var lastLoadWasReset by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
     var search by remember { mutableStateOf(state.searchQuery) }
     var loadVersion by remember { mutableStateOf(0) }
@@ -1269,7 +1294,9 @@ private fun KomgaSeriesList(
         // 排序/搜索触发的 reset 不能被上一页的 loading 挡住
         if (loading && !reset) return
         val version = ++loadVersion
+        lastLoadWasReset = reset
         loading = true
+        resetting = reset
         error = null
         scope.launch {
             try {
@@ -1282,14 +1309,19 @@ private fun KomgaSeriesList(
                     readStatus = state.readStatusFilter?.let { listOf(it) }
                 )
                 if (version != loadVersion) return@launch
-                state.items = if (reset) r.items else state.items + r.items
+                state.items = if (reset) r.items.distinctBy { it.id } else (state.items + r.items).distinctBy { it.id }
                 state.isLast = r.isLast
                 state.page = p + 1
+                state.loaded = true
                 error = null
+                if (reset) gridState.scrollToItem(0)
             } catch (e: Exception) {
                 if (version == loadVersion) error = e.message
             } finally {
-                if (version == loadVersion) loading = false
+                if (version == loadVersion) {
+                    loading = false
+                    resetting = false
+                }
             }
         }
     }
@@ -1297,7 +1329,6 @@ private fun KomgaSeriesList(
     // 仅首次进入加载；从详情返回直接用已有数据和滚动位置
     LaunchedEffect(Unit) {
         if (!state.loaded) {
-            state.loaded = true
             load(reset = true)
         }
     }
@@ -1323,12 +1354,10 @@ private fun KomgaSeriesList(
                 value = search,
                 onValueChange = { search = it },
                 placeholder = { Text("搜索系列…") },
-                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = {
                     state.searchQuery = search.trim()
-                    state.page = 0
                     load(reset = true)
                 }),
                 shape = RoundedCornerShape(24.dp),
@@ -1339,17 +1368,17 @@ private fun KomgaSeriesList(
                             IconButton(onClick = {
                                 search = ""
                                 state.searchQuery = ""
-                                state.page = 0
                                 load(reset = true)
                             }) {
                                 Icon(Icons.Filled.Close, contentDescription = "清空")
                             }
                         }
-                        TextButton(onClick = {
+                        IconButton(onClick = {
                             state.searchQuery = search.trim()
-                            state.page = 0
                             load(reset = true)
-                        }) { Text("搜索") }
+                        }) {
+                            Icon(Icons.Filled.Search, contentDescription = "搜索")
+                        }
                     }
                 }
             )
@@ -1367,7 +1396,6 @@ private fun KomgaSeriesList(
                     KomgaSortState(option.field, option.label, option.defaultAscending)
                 }
                 AppLog.log("Komga", "series sort selected: ${state.sort.query}")
-                state.page = 0
                 load(reset = true)
             }
         }
@@ -1393,7 +1421,6 @@ private fun KomgaSeriesList(
                     onClick = {
                         if (state.readStatusFilter != value) {
                             state.readStatusFilter = value
-                            state.page = 0
                             load(reset = true)
                         }
                     },
@@ -1422,28 +1449,47 @@ private fun KomgaSeriesList(
                             search = ""
                             state.searchQuery = ""
                             state.readStatusFilter = null
-                            state.page = 0
                             load(reset = true)
                         }) { Text("重置筛选") }
                     }
                 }
             }
         } else {
-            LazyVerticalGrid(
-                columns = GridCells.Adaptive(minSize = 110.dp),
-                state = gridState,
-                contentPadding = PaddingValues(16.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-                modifier = Modifier.fillMaxSize()
-            ) {
-                items(state.items, key = { it.id }) { s ->
-                    SeriesGridCard(client, s, onOpenSeries)
+            Column(Modifier.fillMaxSize()) {
+                if (resetting) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
-                if (!state.isLast) {
-                    item {
-                        Box(Modifier.padding(16.dp), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+                if (error != null) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            "加载失败：$error",
+                            color = MaterialTheme.colorScheme.error,
+                            fontSize = 12.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = { load(reset = lastLoadWasReset) }) { Text("重试") }
+                    }
+                }
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(minSize = 110.dp),
+                    state = gridState,
+                    contentPadding = PaddingValues(16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                    modifier = Modifier.weight(1f).fillMaxWidth()
+                ) {
+                    items(state.items, key = { it.id }) { s ->
+                        SeriesGridCard(client, s, onOpenSeries)
+                    }
+                    if (!state.isLast) {
+                        item {
+                            Box(Modifier.padding(16.dp), contentAlignment = Alignment.Center) {
+                                CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
+                            }
                         }
                     }
                 }

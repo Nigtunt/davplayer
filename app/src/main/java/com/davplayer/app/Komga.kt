@@ -194,11 +194,12 @@ class KomgaClient(baseUrl: String, email: String, pass: String) {
         readStatus: List<String>? = null
     ): PagedResult<KomgaBook> {
         val keyword = search.trim()
+        val validStatuses = readStatus?.filter { it.isNotBlank() }.orEmpty()
         val payload = JSONObject().apply {
             if (keyword.isNotEmpty()) put("fullTextSearch", keyword)
-            if (!readStatus.isNullOrEmpty()) {
+            if (validStatuses.isNotEmpty()) {
                 val conditions = JSONArray().apply {
-                    readStatus.forEach { status ->
+                    validStatuses.forEach { status ->
                         put(
                             JSONObject().put(
                                 "readStatus",
@@ -217,8 +218,8 @@ class KomgaClient(baseUrl: String, email: String, pass: String) {
             if (e.code != 404 && e.code != 405) throw e
             val q = StringBuilder("/api/v1/books?page=$page&size=$size")
             if (keyword.isNotEmpty()) q.append("&search=").append(URLEncoder.encode(keyword, "UTF-8"))
-            readStatus?.forEach { status ->
-                if (status.isNotBlank()) q.append("&read_status=").append(URLEncoder.encode(status, "UTF-8"))
+            validStatuses.forEach { status ->
+                q.append("&read_status=").append(URLEncoder.encode(status, "UTF-8"))
             }
             parseBookPage(getJson(q.toString()))
         }
