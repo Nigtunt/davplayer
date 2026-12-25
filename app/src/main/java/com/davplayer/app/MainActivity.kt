@@ -223,14 +223,24 @@ fun App() {
 
     fun jumpToVideoDir(href: String) {
         val filePath = davPathOf(href)
-        // 找到该文件所属的 WebDAV 源，必要时先切换源
-        val match = settings.getSources().firstOrNull { s ->
-            val root = runCatching { webDavRootPath(s.url) }.getOrNull()
-            !root.isNullOrBlank() && filePath.startsWith(root)
+        val targetKey = canonicalVideoKey(filePath)
+        fun matchRootLength(s: DavSource): Int? {
+            val root = runCatching { webDavRootPath(s.url) }.getOrNull() ?: return null
+            if (filePath.startsWith(root)) return root.length
+            val rk = canonicalVideoKey(root)
+            return if (rk.isNotEmpty() && (rk == "/" || targetKey == rk || targetKey.startsWith("$rk/"))) rk.length else null
         }
-        if (match != null && match.id != settings.activeSourceId) {
-            settings.activeSourceId = match.id
-            sourcesVersion++
+        // 优先保留当前已选中的源（例如内网/远程共用相同的 /dav/ 目录结构）
+        val active = settings.activeSource()
+        if (active == null || matchRootLength(active) == null) {
+            val match = settings.getSources()
+                .mapNotNull { s -> matchRootLength(s)?.let { s to it } }
+                .maxByOrNull { it.second }
+                ?.first
+            if (match != null && match.id != settings.activeSourceId) {
+                settings.activeSourceId = match.id
+                sourcesVersion++
+            }
         }
         browseTarget = parentDirOf(filePath)
         tab = Tab.Browse

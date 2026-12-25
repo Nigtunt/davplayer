@@ -151,6 +151,7 @@ object PlayerBridge {
 
     /** Swift 每 5 秒、停止时回调；封面由 VLC 截图后传本地路径 */
     fun reportProgress(url: String, positionMs: Long, durationMs: Long, coverPath: String?) {
+        if (durationMs <= 0L && positionMs <= 0L) return
         val session = sessions[url] ?: return
         SourceStore.record(
             sourceId = session.sourceId,

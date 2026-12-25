@@ -281,18 +281,16 @@ object SourceStore {
         persistHistory(converted)
     }
 
-    private fun matchBestSourceId(canonicalKey: String): String {
-        val matched = sources
-            .map { s ->
-                val rootKey = canonicalVideoKey(sourceRootPathOf(s.url))
-                s to rootKey
-            }
-            .filter { (_, rootKey) ->
-                rootKey.isNotEmpty() && (canonicalKey == rootKey || canonicalKey.startsWith("$rootKey/") || rootKey == "/")
-            }
-            .maxByOrNull { (_, rootKey) -> rootKey.length }
-        return matched?.first?.id ?: sources.firstOrNull()?.id.orEmpty()
-    }
+    fun sourceMatchesPath(source: DavSource, path: String): Boolean =
+        com.davplayer.app.ios.data.sourceMatchesPath(source, path)
+
+    fun resolveSourceForProgress(progress: PlayProgress): DavSource? =
+        resolveSourceForProgress(progress, sources, activeSourceId)
+
+    private fun matchBestSourceId(canonicalKey: String): String =
+        matchBestSource(canonicalKey, sources, activeSourceId)?.id
+            ?: activeSource?.id
+            ?: sources.firstOrNull()?.id.orEmpty()
 
     /** 上次浏览目录（按源隔离） */
     fun lastPath(sourceId: String): String? =
@@ -357,6 +355,41 @@ object SourceStore {
             )
         }.sortedByDescending { it.updatedAt }.toList()
     }
+}
+
+internal fun sourceMatchesPath(source: DavSource, path: String): Boolean {
+    val rootKey = canonicalVideoKey(sourceRootPathOf(source.url))
+    val targetKey = canonicalVideoKey(path)
+    return rootKey.isNotEmpty() && targetKey.isNotEmpty() &&
+        (rootKey == "/" || targetKey == rootKey || targetKey.startsWith("$rootKey/"))
+}
+
+internal fun matchBestSource(
+    canonicalKey: String,
+    sources: List<DavSource>,
+    activeSourceId: String?
+): DavSource? {
+    val matched = sources
+        .map { s -> s to canonicalVideoKey(sourceRootPathOf(s.url)) }
+        .filter { (_, rootKey) ->
+            rootKey.isNotEmpty() && (canonicalKey == rootKey || canonicalKey.startsWith("$rootKey/") || rootKey == "/")
+        }
+    val maxLen = matched.maxOfOrNull { it.second.length } ?: return null
+    val best = matched.filter { it.second.length == maxLen }
+    return best.firstOrNull { it.first.id == activeSourceId }?.first ?: best.first().first
+}
+
+internal fun resolveSourceForProgress(
+    progress: PlayProgress,
+    sources: List<DavSource>,
+    activeSourceId: String?
+): DavSource? {
+    val active = sources.firstOrNull { it.id == activeSourceId } ?: sources.firstOrNull()
+    if (active != null && sourceMatchesPath(active, progress.path)) return active
+    sources.firstOrNull { it.id == progress.sourceId }?.let { return it }
+    return matchBestSource(canonicalVideoKey(progress.path), sources, activeSourceId)
+        ?: active
+        ?: sources.firstOrNull()
 }
 
 /** 百分号编码：只保留 URL 安全字符，避免制表符/换行破坏存储格式 */

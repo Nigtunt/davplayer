@@ -21,6 +21,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -66,15 +68,18 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -1077,15 +1082,20 @@ private fun InlineVideoPlayer(
 ) {
     var playing by remember { mutableStateOf(player.isPlaying) }
     var videoSurface by remember { mutableStateOf<View?>(null) }
-    var position by remember { mutableLongStateOf(player.currentPosition.coerceAtLeast(0)) }
-    var duration by remember { mutableLongStateOf(player.duration.coerceAtLeast(0)) }
+    var position by remember(player) { mutableLongStateOf(player.currentPosition.coerceAtLeast(0)) }
+    var duration by remember(player) { mutableLongStateOf(player.duration.coerceAtLeast(0)) }
     var seekFraction by remember { mutableStateOf<Float?>(null) }
     var seekPreview by remember { mutableStateOf<Long?>(null) }
     var speed by remember(player) { mutableFloatStateOf(initialSpeed) }
     var boosting by remember { mutableStateOf(false) }
     var controlsVisible by remember { mutableStateOf(true) }
+    var interactTick by remember { mutableIntStateOf(0) }
     var menuOpen by remember { mutableStateOf(false) }
     var decodeMenuOpen by remember { mutableStateOf(false) }
+    val latestSpeed by rememberUpdatedState(speed)
+    val latestLongPressSpeed by rememberUpdatedState(longPressSpeed)
+    val latestDuration by rememberUpdatedState(duration)
+    val latestOnToggleFullscreen by rememberUpdatedState(onToggleFullscreen)
 
     DisposableEffect(player) {
         val listener = object : Player.Listener {
@@ -1094,7 +1104,8 @@ private fun InlineVideoPlayer(
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
-                duration = player.duration.coerceAtLeast(0)
+                val d = player.duration
+                if (d > 0L) duration = d
             }
 
             override fun onPlayerError(error: PlaybackException) {
@@ -1107,8 +1118,11 @@ private fun InlineVideoPlayer(
 
     LaunchedEffect(player) {
         while (true) {
-            position = player.currentPosition.coerceAtLeast(0)
-            duration = player.duration.coerceAtLeast(0)
+            if (seekFraction == null && seekPreview == null) {
+                position = player.currentPosition.coerceAtLeast(0)
+            }
+            val d = player.duration
+            if (d > 0L) duration = d
             delay(500)
         }
     }
@@ -1119,8 +1133,8 @@ private fun InlineVideoPlayer(
         }
     }
 
-    LaunchedEffect(controlsVisible, playing) {
-        if (controlsVisible && playing) {
+    LaunchedEffect(controlsVisible, playing, seekFraction != null, seekPreview != null, interactTick) {
+        if (controlsVisible && playing && seekFraction == null && seekPreview == null) {
             delay(4000)
             controlsVisible = false
         }
@@ -1170,24 +1184,24 @@ private fun InlineVideoPlayer(
         Box(
             Modifier
                 .fillMaxSize()
-                .pointerInput(controlsVisible, playing) {
+                .pointerInput(player) {
                     detectTapGestures(
                         onTap = { controlsVisible = !controlsVisible },
-                        onDoubleTap = { onToggleFullscreen() },
+                        onDoubleTap = { latestOnToggleFullscreen() },
                         onLongPress = {
                             boosting = true
-                            player.setPlaybackSpeed(longPressSpeed)
+                            player.setPlaybackSpeed(latestLongPressSpeed)
                         },
                         onPress = {
                             awaitRelease()
                             if (boosting) {
-                                player.setPlaybackSpeed(speed)
+                                player.setPlaybackSpeed(latestSpeed)
                                 boosting = false
                             }
                         }
                     )
                 }
-                .pointerInput(duration) {
+                .pointerInput(player) {
                     var target = 0L
                     detectHorizontalDragGestures(
                         onDragStart = {
@@ -1196,7 +1210,7 @@ private fun InlineVideoPlayer(
                         },
                         onHorizontalDrag = { change, dragAmount ->
                             change.consume()
-                            val dur = player.duration
+                            val dur = latestDuration.takeIf { it > 0L } ?: player.duration
                             if (dur > 0) {
                                 target = (target + dragAmount / size.width * 120_000).toLong()
                                     .coerceIn(0, dur)
@@ -1204,7 +1218,10 @@ private fun InlineVideoPlayer(
                             }
                         },
                         onDragEnd = {
-                            seekPreview?.let { player.seekTo(it) }
+                            seekPreview?.let {
+                                player.seekTo(it)
+                                position = it
+                            }
                             seekPreview = null
                         },
                         onDragCancel = { seekPreview = null }
@@ -1365,6 +1382,7 @@ private fun InlineVideoPlayer(
                         listOf(Color.Transparent, Color.Black.copy(alpha = 0.82f))
                     )
                 )
+                .pointerInput(Unit) { detectTapGestures { interactTick++ } }
                 .navigationBarsPadding()
                 .padding(horizontal = 10.dp)
                 .padding(top = 8.dp, bottom = 12.dp)
@@ -1374,26 +1392,42 @@ private fun InlineVideoPlayer(
             Box(
                 Modifier
                     .fillMaxWidth()
-                    .height(16.dp)
-                    .pointerInput(duration) {
-                        detectTapGestures { tap ->
-                            val f = (tap.x / size.width).coerceIn(0f, 1f)
-                            player.seekTo((f * dur).toLong())
-                        }
-                    }
-                    .pointerInput(duration) {
-                        detectHorizontalDragGestures(
-                            onDragStart = { seekFraction = fraction },
-                            onHorizontalDrag = { change, _ ->
-                                seekFraction = (change.position.x / size.width).coerceIn(0f, 1f)
-                                change.consume()
-                            },
-                            onDragEnd = {
-                                seekFraction?.let { player.seekTo((it * dur).toLong()) }
+                    .height(32.dp)
+                    .pointerInput(player) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            down.consume()
+                            val width = size.width.coerceAtLeast(1)
+                            var currentFrac = (down.position.x / width).coerceIn(0f, 1f)
+                            seekFraction = currentFrac
+                            interactTick++
+                            var committed = false
+                            try {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                    if (change.changedToUpIgnoreConsumed()) {
+                                        currentFrac = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                        change.consume()
+                                        committed = true
+                                        break
+                                    }
+                                    if (!change.pressed) break
+                                    currentFrac = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                    seekFraction = currentFrac
+                                    change.consume()
+                                }
+                            } finally {
+                                val d = latestDuration.takeIf { it > 0L } ?: player.duration
+                                if (committed && d > 0L) {
+                                    val targetMs = (currentFrac * d).toLong().coerceIn(0L, d)
+                                    player.seekTo(targetMs)
+                                    position = targetMs
+                                }
                                 seekFraction = null
-                            },
-                            onDragCancel = { seekFraction = null }
-                        )
+                                interactTick++
+                            }
+                        }
                     }
             ) {
                 Box(
@@ -1416,12 +1450,12 @@ private fun InlineVideoPlayer(
                     Modifier
                         .align(Alignment.CenterStart)
                         .fillMaxWidth(fraction.coerceAtLeast(0.015f))
-                        .height(16.dp)
+                        .height(32.dp)
                 ) {
                     Box(
                         Modifier
                             .align(Alignment.CenterEnd)
-                            .size(11.dp)
+                            .size(12.dp)
                             .clip(CircleShape)
                             .background(DavTheme.Coral)
                     )

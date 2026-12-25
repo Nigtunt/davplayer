@@ -10,7 +10,8 @@ import ComposeApp
 /// 注意：VLCKit 的调用尽量都放在主线程，delegate 回调统一回主线程。
 final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
 
-    let player = VLCMediaPlayer()
+    // 方案 A：关闭 audio-time-stretch，避免长按切 2x 时 scaletempo 重配与 CoreAudio 断音
+    let player = VLCMediaPlayer(options: ["--no-audio-time-stretch"])
     /// 传给 VLCKit 的渲染视图（SwiftUI 用 UIViewRepresentable 承载）
     let videoView = UIView()
 
@@ -94,8 +95,10 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         coverToken += 1
         coverGenerator?.cancelAllCGImageGeneration()
         coverGenerator = nil
-        // 退出前再报一次最终进度
-        onProgress?(currentTime, duration, coverPath)
+        // 仅在真正开始播放、续播 seek 完成且时长有效时回写进度，避免提前退出把云端进度覆盖成 0
+        if playStartedAt > 0 && pendingSeekMs == 0 && duration > 0 {
+            onProgress?(currentTime, duration, coverPath)
+        }
         player.stop()
         player.drawable = nil
         UIApplication.shared.isIdleTimerDisabled = false
@@ -109,7 +112,7 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
             player.pause()
         } else {
             player.play()
-            if desiredRate != 1 {
+            if desiredRate != 1 && abs(player.rate - desiredRate) > 0.01 {
                 player.rate = desiredRate
             }
         }
@@ -124,8 +127,11 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
 
     func setRate(_ value: Double) {
         rate = value
-        desiredRate = Float(value)
-        player.rate = Float(value)
+        let target = Float(value)
+        desiredRate = target
+        if abs(player.rate - target) > 0.001 {
+            player.rate = target
+        }
     }
 
     func selectSubtitle(index: Int32) {
@@ -157,7 +163,7 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         let media = VLCMedia(url: url)
         // WebDAV 走网络，给一点缓冲；Basic 认证用 media option，避免密码出现在 URL 里
         var options: [AnyHashable: Any] = [
-            "network-caching": 2000,
+            "network-caching": 3500,
             // 和 Android 端一样带浏览器 UA，部分网盘直链会校验 UA
             "http-user-agent": "Mozilla/5.0 (iPad; CPU OS 17_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
             "http-referrer": url.absoluteString
@@ -167,6 +173,7 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
             options["http-pwd"] = httpPass
         }
         media.addOptions(options)
+        media.addOption(":no-audio-time-stretch")
 
         player.media = media
         player.play()
@@ -238,7 +245,7 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
             isPlaying = true
             errorMessage = nil
             UIApplication.shared.isIdleTimerDisabled = true
-            if desiredRate != 1 {
+            if desiredRate != 1 && abs(player.rate - desiredRate) > 0.01 {
                 player.rate = desiredRate
             }
             if pendingSeekMs > 0 {
@@ -297,19 +304,17 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         }
     }
 
-    /// 首次在真正开始播放 2.5 秒后截封面（避免续播时 seek 未生效），之后每 5 秒
-    /// 按当前播放进度刷新一次封面
+    /// 首次在真正开始播放 2.5 秒后截一次封面（避免续播时 seek 未生效、倍速期间抢主线程），
+    /// 不再每 5 秒同步截屏阻塞 GPU。
     private func refreshCoverIfNeeded(now: TimeInterval) {
         guard !coverInFlight else { return }
-        if lastCoverUpdateAt == 0 {
-            guard now - playStartedAt >= 2.5 else { return }
-        } else {
-            guard now - lastCoverUpdateAt >= 5 else { return }
-        }
+        guard coverPath == nil, lastCoverUpdateAt == 0 else { return }
+        guard playStartedAt > 0, now - playStartedAt >= 2.5 else { return }
+        guard abs(desiredRate - 1.0) < 0.01 else { return }
         refreshCover(now: now)
     }
 
-    /// 生成/刷新封面：优先直接截当前渲染画面（和安卓端一致，对 MKV/RMVB 等容器也有效），
+    /// 生成封面：优先直接截当前渲染画面（和安卓端一致，对 MKV/RMVB 等容器也有效），
     /// 截不到（例如 OpenGL 图层无法快照）再用 AVFoundation 按当前播放位置抽帧。
     /// 不用 VLCKit 的 saveVideoSnapshot：部分流上会抛 Objective-C 异常导致进程崩溃。
     private func refreshCover(now: TimeInterval) {
@@ -318,11 +323,30 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         let position = coverPosition()
         lastCoverUpdateAt = now
 
-        if let frame = captureRenderedFrame(), saveCoverImage(frame, to: path) {
-            avCoverRetryAfter = 0
-            coverPath = path
-            onProgress?(currentTime, duration, path)
-            PlayerBridge.shared.log(message: "封面已更新（渲染画面）@\(Int(position))s")
+        if let rawFrame = captureRenderedFrame() {
+            coverInFlight = true
+            let token = coverToken
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                let saved = Self.processAndSaveCover(rawFrame, to: path)
+                DispatchQueue.main.async {
+                    guard let self, self.coverToken == token else { return }
+                    self.coverInFlight = false
+                    if saved {
+                        self.avCoverRetryAfter = 0
+                        self.coverPath = path
+                        self.onProgress?(self.currentTime, self.duration, path)
+                        PlayerBridge.shared.log(message: "封面已更新（渲染画面）@\(Int(position))s")
+                    } else if Date().timeIntervalSince1970 >= self.avCoverRetryAfter {
+                        self.coverInFlight = true
+                        self.generateCoverViaAVFoundation(
+                            mediaURL: mediaURL,
+                            sourceURL: sourceURL,
+                            path: path,
+                            position: position
+                        )
+                    }
+                }
+            }
             return
         }
 
@@ -410,16 +434,21 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         }
     }
 
-    /// 截取 VLC 渲染视图（drawHierarchy 能带上 OpenGL 图层内容）
+    /// 截取 VLC 渲染视图（afterScreenUpdates: false 避免强制主线程等 GPU 同步提交）
     private func captureRenderedFrame() -> UIImage? {
         let bounds = videoView.bounds
         guard bounds.width > 1, bounds.height > 1 else { return nil }
         let capture = UIGraphicsImageRenderer(bounds: bounds).image { context in
-            if !videoView.drawHierarchy(in: bounds, afterScreenUpdates: true) {
+            if !videoView.drawHierarchy(in: bounds, afterScreenUpdates: false) {
                 videoView.layer.render(in: context.cgContext)
             }
         }
-        guard capture.cgImage != nil, !isMostlyBlack(capture) else { return nil }
+        guard capture.cgImage != nil else { return nil }
+        return capture
+    }
+
+    private static func processAndSaveCover(_ capture: UIImage, to path: String) -> Bool {
+        guard !isMostlyBlack(capture) else { return false }
         let maxWidth: CGFloat = 320
         let scale = min(1, maxWidth / capture.size.width)
         let target = CGSize(
@@ -428,13 +457,15 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         )
         let format = UIGraphicsImageRendererFormat.default()
         format.scale = 1
-        return UIGraphicsImageRenderer(size: target, format: format).image { _ in
+        let resized = UIGraphicsImageRenderer(size: target, format: format).image { _ in
             capture.draw(in: CGRect(origin: .zero, size: target))
         }
+        guard let data = resized.jpegData(compressionQuality: 0.85) else { return false }
+        return (try? data.write(to: URL(fileURLWithPath: path), options: .atomic)) != nil
     }
 
     /// 纯黑画面通常是图层没被截到，避免把黑图当封面保存
-    private func isMostlyBlack(_ image: UIImage) -> Bool {
+    private static func isMostlyBlack(_ image: UIImage) -> Bool {
         guard let cgImage = image.cgImage else { return true }
         let width = 8
         let height = 8
@@ -461,11 +492,6 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
             let average = total / (width * height * 3)
             return average < 3
         }
-    }
-
-    private func saveCoverImage(_ image: UIImage, to path: String) -> Bool {
-        guard let data = image.jpegData(compressionQuality: 0.85) else { return false }
-        return (try? data.write(to: URL(fileURLWithPath: path), options: .atomic)) != nil
     }
 
     /// 按原始播放地址生成稳定的封面缓存路径（重定向后的临时直链不能作为 key）
