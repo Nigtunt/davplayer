@@ -169,7 +169,7 @@ fun buildKomgaImageLoader(ctx: Context, client: KomgaClient): ImageLoader =
     ImageLoader.Builder(ctx)
         .components {
             add(SecureImageKeyer())
-            add(SecureImageFetcher.Factory(ctx.applicationContext, client.http))
+            add(SecureImageFetcher.Factory(ctx.applicationContext, client.imageHttp))
         }
         // 关闭淡入：缓存命中直接显示，避免"闪一下"
         .crossfade(false)

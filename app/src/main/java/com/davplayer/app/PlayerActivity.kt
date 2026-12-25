@@ -309,6 +309,7 @@ fun PlayerScreen(
     val positionMs = remember { mutableStateOf(0L) }
     val durationMs = remember { mutableStateOf(0L) }
     val controlsVisible = remember { mutableStateOf(true) }
+    var sliderDragging by remember { mutableStateOf(false) }
     val boosting = remember { mutableStateOf(false) }
     val baseSpeed = remember { mutableStateOf(1f) }
     val speedPresets = remember { listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f, 3f) }
@@ -337,7 +338,8 @@ fun PlayerScreen(
             override fun onPlaybackStateChanged(state: Int) {
                 if (errorMsg.value == null) isBuffering.value = state == Player.STATE_BUFFERING
                 if (state == Player.STATE_READY) {
-                    durationMs.value = player.duration.coerceAtLeast(0)
+                    val d = player.duration
+                    if (d > 0L) durationMs.value = d
                 }
             }
 
@@ -405,7 +407,8 @@ fun PlayerScreen(
     LaunchedEffect(Unit) {
         while (true) {
             positionMs.value = player.currentPosition.coerceAtLeast(0)
-            durationMs.value = player.duration.coerceAtLeast(0)
+            val d = player.duration
+            if (d > 0L) durationMs.value = d
             delay(500)
         }
     }
@@ -415,8 +418,8 @@ fun PlayerScreen(
             if (player.isPlaying) saveHistory(false)
         }
     }
-    LaunchedEffect(controlsVisible.value, isPlaying.value) {
-        if (controlsVisible.value && isPlaying.value) {
+    LaunchedEffect(controlsVisible.value, isPlaying.value, sliderDragging) {
+        if (controlsVisible.value && isPlaying.value && !sliderDragging) {
             delay(4000)
             controlsVisible.value = false
         }
@@ -619,20 +622,19 @@ fun PlayerScreen(
                     .padding(horizontal = 12.dp)
                     .padding(bottom = 4.dp)
             ) {
-                var dragging by remember { mutableStateOf(false) }
                 var dragValue by remember { mutableStateOf(0f) }
                 val dur = durationMs.value.coerceAtLeast(0)
-                val sliderValue = if (dragging) dragValue
+                val sliderValue = if (sliderDragging) dragValue
                 else positionMs.value.toFloat().coerceIn(0f, dur.toFloat().coerceAtLeast(1f))
 
                 // 品牌渐变进度条 + 白色圆点滑块
                 Slider(
                     value = sliderValue,
                     valueRange = 0f..dur.toFloat().coerceAtLeast(1f),
-                    onValueChange = { dragging = true; dragValue = it },
+                    onValueChange = { sliderDragging = true; dragValue = it },
                     onValueChangeFinished = {
                         player.seekTo(dragValue.toLong())
-                        dragging = false
+                        sliderDragging = false
                     },
                     thumb = {
                         Box(
@@ -677,7 +679,7 @@ fun PlayerScreen(
                         )
                     }
                     Text(
-                        "${formatMs(if (dragging) dragValue.toLong() else positionMs.value)} / ${formatMs(dur)}",
+                        "${formatMs(if (sliderDragging) dragValue.toLong() else positionMs.value)} / ${formatMs(dur)}",
                         color = Color.White,
                         style = MaterialTheme.typography.bodySmall
                     )

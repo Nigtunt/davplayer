@@ -43,6 +43,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -177,7 +178,7 @@ class KomgaSeriesListState {
         )
     )
     var loaded = false
-    val gridState = LazyGridState()
+    var gridState by mutableStateOf(LazyGridState())
 }
 
 /** 全库搜索状态：提升到路由层，进入系列详情返回后不丢状态与滚动位置 */
@@ -199,7 +200,7 @@ class KomgaGlobalSearchState {
     var bookError by mutableStateOf<String?>(null)
     var searched by mutableStateOf(false)
     var reqVersion = 0
-    val tabListStates = List(3) { LazyListState() }
+    var tabListStates by mutableStateOf(List(3) { LazyListState() })
 }
 
 sealed interface KomgaRoute {
@@ -324,6 +325,7 @@ private fun KomgaGlobalSearch(
     onOpenSeries: (String, String) -> Unit
 ) {
     val ctx = LocalContext.current
+    val focusManager = LocalFocusManager.current
     val scope = rememberCoroutineScope()
     var loading by remember { mutableStateOf(false) }
     var loadingMoreSeries by remember { mutableStateOf(false) }
@@ -376,6 +378,7 @@ private fun KomgaGlobalSearch(
             return
         }
         val version = ++state.reqVersion
+        focusManager.clearFocus()
         loading = true
         loadingMoreSeries = false
         loadingMoreBooks = false
@@ -435,7 +438,7 @@ private fun KomgaGlobalSearch(
                     state.bookIsLast = true
                     state.bookError = e.message ?: "漫画搜索失败"
                 }
-                state.tabListStates.forEach { it.scrollToItem(0) }
+                state.tabListStates = List(3) { LazyListState() }
             } finally {
                 if (version == state.reqVersion) loading = false
             }
@@ -1296,7 +1299,6 @@ private fun KomgaSeriesList(
     var search by remember { mutableStateOf(state.searchQuery) }
     var loadVersion by remember { mutableStateOf(0) }
     val scope = rememberCoroutineScope()
-    val gridState = state.gridState
 
     fun load(reset: Boolean) {
         // 排序/搜索触发的 reset 不能被上一页的 loading 挡住
@@ -1322,7 +1324,7 @@ private fun KomgaSeriesList(
                 state.page = p + 1
                 state.loaded = true
                 error = null
-                if (reset) gridState.scrollToItem(0)
+                if (reset) state.gridState = LazyGridState()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1346,7 +1348,7 @@ private fun KomgaSeriesList(
     // 滚动到底自动加载下一页
     val shouldLoadMore by remember {
         derivedStateOf {
-            val info = gridState.layoutInfo
+            val info = state.gridState.layoutInfo
             val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
             info.totalItemsCount > 0 && lastVisible >= info.totalItemsCount - 6
         }
@@ -1486,7 +1488,7 @@ private fun KomgaSeriesList(
                 }
                 LazyVerticalGrid(
                     columns = GridCells.Adaptive(minSize = 110.dp),
-                    state = gridState,
+                    state = state.gridState,
                     contentPadding = PaddingValues(16.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp),
