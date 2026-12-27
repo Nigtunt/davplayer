@@ -12,14 +12,28 @@ import androidx.media3.exoplayer.video.VideoRendererEventListener
 import java.util.ArrayList
 
 /**
- * 在系统 MediaCodec 之前加入 FFmpeg 视频软解，用于 Hi10P/10bit AVC 等
- * Android 自带 c2.android.avc.decoder 无法处理的格式。
+ * SW 模式下的 FFmpeg 视频软解渲染器：
+ * - [preferFfmpeg] = true：排在系统 MediaCodec 之前，用于 Hi10P/10bit AVC 等；
+ * - [includeFfmpegFallback] = true：排在 MediaCodec 之后，仅在系统软件解码器
+ *   不支持当前格式（如未带文件名标记的 10bit）时兜底。
  */
 @UnstableApi
 class FfmpegRenderersFactory(
     context: Context,
-    private val preferFfmpeg: Boolean
+    private val preferFfmpeg: Boolean,
+    private val includeFfmpegFallback: Boolean = false
 ) : DefaultRenderersFactory(context) {
+
+    private fun createFfmpegRenderer(
+        allowedVideoJoiningTimeMs: Long,
+        eventHandler: Handler,
+        eventListener: VideoRendererEventListener
+    ): Renderer = FfmpegVideoRenderer(
+        allowedVideoJoiningTimeMs,
+        eventHandler,
+        eventListener,
+        DefaultRenderersFactory.MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY
+    )
 
     override fun buildVideoRenderers(
         context: Context,
@@ -31,20 +45,15 @@ class FfmpegRenderersFactory(
         allowedVideoJoiningTimeMs: Long,
         out: ArrayList<Renderer>
     ) {
+        val available = FfmpegLibrary.isAvailable()
         AppLog.log(
             "CODEC",
-            "ffmpeg available=${FfmpegLibrary.isAvailable()} version=${FfmpegLibrary.getVersion()} " +
-                "supportsAvc=${FfmpegLibrary.supportsFormat("video/avc")} prefer=$preferFfmpeg"
+            "ffmpeg available=$available version=${FfmpegLibrary.getVersion()} " +
+                "supportsAvc=${FfmpegLibrary.supportsFormat("video/avc")} " +
+                "prefer=$preferFfmpeg fallback=$includeFfmpegFallback"
         )
-        if (preferFfmpeg && FfmpegLibrary.isAvailable()) {
-            out.add(
-                FfmpegVideoRenderer(
-                    allowedVideoJoiningTimeMs,
-                    eventHandler,
-                    eventListener,
-                    DefaultRenderersFactory.MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY
-                )
-            )
+        if (preferFfmpeg && available) {
+            out.add(createFfmpegRenderer(allowedVideoJoiningTimeMs, eventHandler, eventListener))
         }
         super.buildVideoRenderers(
             context,
@@ -56,5 +65,8 @@ class FfmpegRenderersFactory(
             allowedVideoJoiningTimeMs,
             out
         )
+        if (!preferFfmpeg && includeFfmpegFallback && available) {
+            out.add(createFfmpegRenderer(allowedVideoJoiningTimeMs, eventHandler, eventListener))
+        }
     }
 }

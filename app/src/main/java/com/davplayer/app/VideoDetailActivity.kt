@@ -114,10 +114,12 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import java.net.URLDecoder
+import java.util.concurrent.Executors
 
 @OptIn(UnstableApi::class)
 class VideoDetailActivity : ComponentActivity() {
@@ -131,6 +133,7 @@ class VideoDetailActivity : ComponentActivity() {
         const val EXTRA_SIZE = "size"
         const val EXTRA_LAST_MODIFIED = "last_modified"
         private const val EXTERNAL_SUBTITLE_LABEL = "davplayer-external:"
+        private const val COVER_MAX_WIDTH = 640
     }
 
     private val playerState = mutableStateOf<ExoPlayer?>(null)
@@ -152,6 +155,7 @@ class VideoDetailActivity : ComponentActivity() {
     private var dummySurface: Surface? = null
     private var dummySurfaceTexture: SurfaceTexture? = null
     private val historyStore by lazy { HistoryStore(this) }
+    private val historyExecutor = Executors.newSingleThreadExecutor()
     private val fullscreen = mutableStateOf(false)
     private val switching = mutableStateOf(false)
     private val decodeMode = mutableStateOf(VideoDecodeMode.HW_PLUS)
@@ -284,19 +288,28 @@ class VideoDetailActivity : ComponentActivity() {
                 .setUri(videoUrl)
                 .apply { if (sub != null) setSubtitleConfigurations(listOf(sub)) }
                 .build()
-            val preferFfmpeg = mode == VideoDecodeMode.SW
+            val sw = mode == VideoDecodeMode.SW
+            // 普通 8bit 优先系统软件解码器：解码结果直接送 Surface，避免旧版 NextLib
+            // FFmpeg 的 CPU 拷贝 + swscale 开销；10bit 文件名直接优先 FFmpeg，
+            // 其余格式（如未带文件名标记的 10bit）由排在后面的 FFmpeg 兜底。
+            val preferFfmpeg = sw && looksLike10Bit(videoTitle)
+            val ffmpegFallback = sw && !preferFfmpeg
             AppLog.log(
                 "PLAYER",
-                "init mode=${mode.label} storage=${mode.storage} " +
-                    "preferFfmpeg=$preferFfmpeg title=$videoTitle"
+                "init mode=${mode.label} storage=${mode.storage} sw=$sw " +
+                    "preferFfmpeg=$preferFfmpeg ffmpegFallback=$ffmpegFallback title=$videoTitle"
             )
-            val renderersFactory = FfmpegRenderersFactory(this, preferFfmpeg).apply {
+            val renderersFactory = FfmpegRenderersFactory(
+                this,
+                preferFfmpeg = preferFfmpeg,
+                includeFfmpegFallback = ffmpegFallback
+            ).apply {
                 setEnableDecoderFallback(true)
-                if (mode == VideoDecodeMode.SW) {
+                if (sw) {
                     setMediaCodecSelector { mimeType, secure, tunneling ->
                         MediaCodecSelector.DEFAULT
                             .getDecoderInfos(mimeType, secure, tunneling)
-                            .sortedByDescending { it.softwareOnly }
+                            .filter { it.softwareOnly }
                     }
                 }
             }
@@ -591,11 +604,12 @@ class VideoDetailActivity : ComponentActivity() {
         val now = android.os.SystemClock.elapsedRealtime()
         // 同一张封面每 10 秒覆盖一次，避免生成大量文件
         if (lastCoverCaptureAt > 0 && now - lastCoverCaptureAt < 10_000L) return
+        val href = videoHref
         when (view) {
             is TextureView -> {
                 val bitmap = view.bitmap ?: return
                 lastCoverCaptureAt = now
-                saveCoverBitmap(bitmap, recycleAfter = false)
+                saveCoverBitmapAsync(bitmap, href)
             }
             is SurfaceView -> {
                 if (view.width <= 0 || view.height <= 0) return
@@ -606,7 +620,8 @@ class VideoDetailActivity : ComponentActivity() {
                     bitmap,
                     { result ->
                         if (result == PixelCopy.SUCCESS) {
-                            saveCoverBitmap(bitmap, recycleAfter = true)
+                            if (isDestroyed) bitmap.recycle()
+                            else saveCoverBitmapAsync(bitmap, href)
                         } else {
                             bitmap.recycle()
                         }
@@ -617,17 +632,31 @@ class VideoDetailActivity : ComponentActivity() {
         }
     }
 
-    private fun saveCoverBitmap(bitmap: Bitmap, recycleAfter: Boolean) {
-        if (isMostlyBlack(bitmap)) {
-            if (recycleAfter) bitmap.recycle()
-            return
-        }
-        runCatching {
-            historyStore.coverFile(videoHref).outputStream().use { output ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 86, output)
+    /** 缩放 + 黑帧检测 + JPEG 编码全部放到 IO 线程，避免播放中卡主线程 */
+    private fun saveCoverBitmapAsync(bitmap: Bitmap, href: String) {
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                if (isMostlyBlack(bitmap)) return@launch
+                val scaled = if (bitmap.width > COVER_MAX_WIDTH) {
+                    val height = (bitmap.height.toLong() * COVER_MAX_WIDTH / bitmap.width)
+                        .coerceAtLeast(1L).toInt()
+                    Bitmap.createScaledBitmap(bitmap, COVER_MAX_WIDTH, height, true)
+                } else {
+                    bitmap
+                }
+                try {
+                    runCatching {
+                        historyStore.coverFile(href).outputStream().use { output ->
+                            scaled.compress(Bitmap.CompressFormat.JPEG, 86, output)
+                        }
+                    }
+                } finally {
+                    if (scaled !== bitmap && !scaled.isRecycled) scaled.recycle()
+                }
+            } finally {
+                if (!bitmap.isRecycled) bitmap.recycle()
             }
         }
-        if (recycleAfter) bitmap.recycle()
     }
 
     private fun isMostlyBlack(bitmap: Bitmap): Boolean {
@@ -696,38 +725,50 @@ class VideoDetailActivity : ComponentActivity() {
         }
     }
 
-    private fun saveHistory() {
+    private fun saveHistory(immediate: Boolean = false) {
         val exo = player ?: return
         if (videoHref.isBlank()) return
         // 仅打开页面/停在起点未真正播放时，不刷新历史时间戳，避免旧进度在 LWW 合并里覆盖其他设备的新进度
         if (!playbackStarted) return
-        val previous = historyStore.get(videoHref)
-        val duration = exo.duration.coerceAtLeast(previous?.durationMs ?: 0L).coerceAtLeast(1L)
-        var position = exo.currentPosition.coerceAtLeast(0)
-        if (duration > 1 && duration - position < 8000) position = 0
-        historyStore.upsert(
-            HistoryItem(
-                href = videoHref,
-                title = videoTitle,
-                positionMs = position,
-                durationMs = duration,
-                updatedAt = System.currentTimeMillis()
-            )
-        )
-        VideoSyncManager.syncInBackground(this, immediate = true)
+        val position = exo.currentPosition.coerceAtLeast(0)
+        val duration = exo.duration
+        val href = videoHref
+        val title = videoTitle
+        val appCtx = applicationContext
+        if (historyExecutor.isShutdown) return
+        // 历史读写和同步节流都放到独立单线程按顺序执行：
+        // 避免每 5 秒读写 JSON / 触发同步卡主线程，也避免旧任务覆盖暂停时的最终进度。
+        historyExecutor.execute {
+            runCatching {
+                val previous = historyStore.get(href)
+                val dur = duration.coerceAtLeast(previous?.durationMs ?: 0L).coerceAtLeast(1L)
+                var pos = position
+                if (dur > 1 && dur - pos < 8000) pos = 0
+                historyStore.upsert(
+                    HistoryItem(
+                        href = href,
+                        title = title,
+                        positionMs = pos,
+                        durationMs = dur,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+                VideoSyncManager.syncInBackground(appCtx, immediate = immediate)
+            }
+        }
     }
 
     override fun onPause() {
-        saveHistory()
+        saveHistory(immediate = true)
         player?.pause()
         super.onPause()
     }
 
     override fun onDestroy() {
-        saveHistory()
         releaseDummySurface()
         player?.release()
         player = null
+        historyExecutor.shutdown()
         super.onDestroy()
     }
 }

@@ -2916,7 +2916,7 @@ fun SettingsScreen(
                     Column(Modifier.weight(1f)) {
                         Text("解码方式", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
                         Text(
-                            "SW 使用 FFmpeg 软解；HW copy/ HW+ 使用 MediaCodec。播放器内也可以随时切换",
+                            "SW 优先系统软解（10bit 自动切换 FFmpeg 软解）；HW copy/ HW+ 使用 MediaCodec。播放器内也可以随时切换",
                             fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
