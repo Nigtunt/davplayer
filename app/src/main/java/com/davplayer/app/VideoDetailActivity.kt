@@ -103,6 +103,9 @@ import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -111,6 +114,8 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.LoadEventInfo
+import androidx.media3.exoplayer.source.MediaLoadData
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
@@ -120,6 +125,8 @@ import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import java.net.URLDecoder
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 @OptIn(UnstableApi::class)
 class VideoDetailActivity : ComponentActivity() {
@@ -156,6 +163,14 @@ class VideoDetailActivity : ComponentActivity() {
     private var dummySurfaceTexture: SurfaceTexture? = null
     private val historyStore by lazy { HistoryStore(this) }
     private val historyExecutor = Executors.newSingleThreadExecutor()
+    private val playbackHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .addInterceptor(HttpLogInterceptor())
+            .build()
+    }
     private val fullscreen = mutableStateOf(false)
     private val switching = mutableStateOf(false)
     private val decodeMode = mutableStateOf(VideoDecodeMode.HW_PLUS)
@@ -271,9 +286,52 @@ class VideoDetailActivity : ComponentActivity() {
         if (videoUrl.isBlank()) videoUrl = client.fileUrl(videoHref)
         return runCatching {
             val headers = client.authHeaders()
-            val dataSource = OkHttpDataSource.Factory(
-                OkHttpClient.Builder().addInterceptor(HttpLogInterceptor()).build()
-            ).setDefaultRequestProperties(headers)
+            val dataSource = OkHttpDataSource.Factory(playbackHttpClient)
+                .setTransferListener(object : TransferListener {
+                    private val windowBytes = AtomicLong(0L)
+                    private val windowStart = AtomicLong(android.os.SystemClock.elapsedRealtime())
+
+                    override fun onTransferInitializing(
+                        source: DataSource,
+                        dataSpec: DataSpec,
+                        isNetwork: Boolean
+                    ) = Unit
+
+                    override fun onTransferStart(
+                        source: DataSource,
+                        dataSpec: DataSpec,
+                        isNetwork: Boolean
+                    ) {
+                        AppLog.log(
+                            "NET",
+                            "open pos=${dataSpec.position} len=${dataSpec.length} uri=${dataSpec.uri.path}"
+                        )
+                    }
+
+                    override fun onBytesTransferred(
+                        source: DataSource,
+                        dataSpec: DataSpec,
+                        isNetwork: Boolean,
+                        bytesTransferred: Int
+                    ) {
+                        windowBytes.addAndGet(bytesTransferred.toLong())
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        val start = windowStart.get()
+                        val elapsed = now - start
+                        if (elapsed >= 3000L && windowStart.compareAndSet(start, now)) {
+                            val bytes = windowBytes.getAndSet(0L)
+                            val kbps = bytes * 8 / elapsed.coerceAtLeast(1L)
+                            AppLog.log("NET", "throughput ${kbps}kbps bytes=$bytes window=${elapsed}ms")
+                        }
+                    }
+
+                    override fun onTransferEnd(
+                        source: DataSource,
+                        dataSpec: DataSpec,
+                        isNetwork: Boolean
+                    ) = Unit
+                })
+                .setDefaultRequestProperties(headers)
             val sub = subtitleHref.value?.let { subHref ->
                 MediaItem.SubtitleConfiguration.Builder(
                     android.net.Uri.parse(client.fileUrl(subHref))
@@ -316,7 +374,8 @@ class VideoDetailActivity : ComponentActivity() {
             ExoPlayer.Builder(this, renderersFactory)
                 .setLoadControl(
                     DefaultLoadControl.Builder()
-                        .setBufferDurationsMs(10_000, 45_000, 1_500, 3_000)
+                        .setBufferDurationsMs(20_000, 60_000, 5_000, 10_000)
+                        .setPrioritizeTimeOverSizeThresholds(true)
                         .build()
                 )
                 .setMediaSourceFactory(DefaultMediaSourceFactory(dataSource))
@@ -345,12 +404,18 @@ class VideoDetailActivity : ComponentActivity() {
                         }
 
                         override fun onPlaybackStateChanged(playbackState: Int) {
+                            AppLog.log(
+                                "PLAY",
+                                "state=${playbackStateName(playbackState)} pos=${exoPlayer.currentPosition}ms " +
+                                    "ahead=${exoPlayer.bufferedPosition - exoPlayer.currentPosition}ms"
+                            )
                             if (playbackState == Player.STATE_READY) {
                                 this@VideoDetailActivity.saveHistory()
                             }
                         }
 
                         override fun onIsPlayingChanged(isPlaying: Boolean) {
+                            AppLog.log("PLAY", "isPlaying=$isPlaying pos=${exoPlayer.currentPosition}ms")
                             if (isPlaying) playbackStarted = true
                         }
 
@@ -397,6 +462,44 @@ class VideoDetailActivity : ComponentActivity() {
                             AppLog.log(
                                 "CODEC",
                                 "video codec error ${error.javaClass.simpleName}: ${error.message}"
+                            )
+                        }
+
+                        override fun onDroppedVideoFrames(
+                            eventTime: AnalyticsListener.EventTime,
+                            droppedFrames: Int,
+                            elapsedMsSinceLastDrop: Long
+                        ) {
+                            AppLog.log(
+                                "DROP",
+                                "dropped=$droppedFrames in ${elapsedMsSinceLastDrop}ms pos=${exoPlayer.currentPosition}ms"
+                            )
+                        }
+
+                        override fun onAudioUnderrun(
+                            eventTime: AnalyticsListener.EventTime,
+                            bufferSize: Int,
+                            bufferSizeMs: Long,
+                            elapsedSinceLastUnderrunMs: Long
+                        ) {
+                            AppLog.log(
+                                "AUDIO",
+                                "underrun bufferSize=$bufferSize bufferMs=$bufferSizeMs " +
+                                    "sinceLastMs=$elapsedSinceLastUnderrunMs pos=${exoPlayer.currentPosition}ms"
+                            )
+                        }
+
+                        override fun onLoadError(
+                            eventTime: AnalyticsListener.EventTime,
+                            loadEventInfo: LoadEventInfo,
+                            mediaLoadData: MediaLoadData,
+                            error: java.io.IOException,
+                            wasCanceled: Boolean
+                        ) {
+                            AppLog.log(
+                                "LOAD",
+                                "error canceled=$wasCanceled ${error.javaClass.simpleName}: ${error.message} " +
+                                    "pos=${loadEventInfo.dataSpec.position} bytes=${loadEventInfo.bytesLoaded}"
                             )
                         }
 
@@ -1234,10 +1337,13 @@ private fun InlineVideoPlayer(
                             player.setPlaybackSpeed(latestLongPressSpeed)
                         },
                         onPress = {
-                            awaitRelease()
-                            if (boosting) {
-                                player.setPlaybackSpeed(latestSpeed)
-                                boosting = false
+                            try {
+                                awaitRelease()
+                            } finally {
+                                if (boosting) {
+                                    player.setPlaybackSpeed(latestSpeed)
+                                    boosting = false
+                                }
                             }
                         }
                     )
@@ -1614,6 +1720,14 @@ private fun DetailCard(content: @Composable ColumnScope.() -> Unit) {
             .padding(13.dp),
         content = content
     )
+}
+
+private fun playbackStateName(state: Int): String = when (state) {
+    Player.STATE_IDLE -> "IDLE"
+    Player.STATE_BUFFERING -> "BUFFERING"
+    Player.STATE_READY -> "READY"
+    Player.STATE_ENDED -> "ENDED"
+    else -> state.toString()
 }
 
 private fun looksLike10Bit(name: String): Boolean {
