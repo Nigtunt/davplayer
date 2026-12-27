@@ -2,7 +2,7 @@
 
 **WebDAV 视频播放器 + Komga 漫画阅读器**（Android & iOS），可配合 OpenList / Alist 等 WebDAV 服务与 [Komga](https://komga.org/) 漫画服务器使用。
 
-当前 Android 版本：**v3.4.2（versionCode 21）** · [下载 APK](https://github.com/Nigtunt/davplayer/releases/latest)
+当前 Android 版本：**v3.4.3（versionCode 22）** · [下载 APK](https://github.com/Nigtunt/davplayer/releases/latest)
 
 ---
 
@@ -59,7 +59,7 @@
 | 领域 | Android | iOS |
 |---|---|---|
 | 语言 / UI | Kotlin + Jetpack Compose (Material 3) | Compose Multiplatform + SwiftUI 壳 |
-| 播放内核 | Media3 / ExoPlayer `1.4.1` + OkHttp DataSource + NextLib FFmpeg 软解 (`0.8.1`) | MobileVLCKit `3.7.5`（CocoaPods，`xcframework`） |
+| 播放内核 | Media3 / ExoPlayer `1.11.2` + OkHttp DataSource + NextLib FFmpeg 软解 (`0.8.1`) | MobileVLCKit `3.7.5`（CocoaPods，`xcframework`） |
 | WebDAV | OkHttp 手写 PROPFIND + OpenList API 移动 | Ktor PROPFIND 客户端 |
 | 漫画接口 | Komga REST API（Basic 认证） | Komga REST API |
 | 图片与加密 | Coil `2.6.0` + AES-256-GCM (Android KeyStore) | 自定义解码与缓存（见 `ios/TODO.md`） |
