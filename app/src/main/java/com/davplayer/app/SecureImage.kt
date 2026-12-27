@@ -12,6 +12,7 @@ import coil.fetch.SourceResult
 import coil.key.Keyer
 import coil.request.Options
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -113,6 +114,10 @@ object SecureImageStore {
     }
 }
 
+/** 图片网络下载共享的有界并发调度器：同步 execute 不受 OkHttp Dispatcher 约束，改用此调度器限制并发数 */
+@OptIn(ExperimentalCoroutinesApi::class)
+private val imageDownloadDispatcher = Dispatchers.IO.limitedParallelism(4)
+
 /** Coil Fetcher：所有 SecureImage 请求都经过加密缓存层 */
 class SecureImageFetcher(
     private val ctx: Context,
@@ -120,26 +125,29 @@ class SecureImageFetcher(
     private val image: SecureImage
 ) : Fetcher {
 
-    override suspend fun fetch(): FetchResult = withContext(Dispatchers.IO) {
+    override suspend fun fetch(): FetchResult {
         val shortUrl = image.url.substringAfterLast('/').ifBlank { image.url.takeLast(40) }
         val t0 = android.os.SystemClock.elapsedRealtime()
         if (!image.refresh) {
-            SecureImageStore.get(ctx, image.url)?.let {
+            val cached = withContext(Dispatchers.IO) { SecureImageStore.get(ctx, image.url) }
+            if (cached != null) {
                 AppLog.log("CACHE", "命中加密缓存 $shortUrl (${android.os.SystemClock.elapsedRealtime() - t0}ms)")
-                return@withContext toResult(it, DataSource.DISK)
+                return toResult(cached, DataSource.DISK)
             }
         }
         AppLog.log("CACHE", (if (image.refresh) "强制刷新 " else "缓存未命中 ") + shortUrl + "，联网下载")
-        val bytes = http.newCall(Request.Builder().url(image.url).build()).execute().use { r ->
-            if (!r.isSuccessful) throw IOException("HTTP ${r.code}")
-            r.body?.bytes() ?: throw IOException("empty body")
+        val bytes = withContext(imageDownloadDispatcher) {
+            http.newCall(Request.Builder().url(image.url).build()).execute().use { r ->
+                if (!r.isSuccessful) throw IOException("HTTP ${r.code}")
+                r.body?.bytes() ?: throw IOException("empty body")
+            }
         }
-        SecureImageStore.put(ctx, image.url, bytes)
+        withContext(Dispatchers.IO) { SecureImageStore.put(ctx, image.url, bytes) }
         AppLog.log(
             "CACHE",
             "下载完成 $shortUrl (${bytes.size / 1024} KB, ${android.os.SystemClock.elapsedRealtime() - t0}ms)，已加密保存"
         )
-        toResult(bytes, DataSource.NETWORK)
+        return toResult(bytes, DataSource.NETWORK)
     }
 
     private fun toResult(bytes: ByteArray, source: DataSource): SourceResult =

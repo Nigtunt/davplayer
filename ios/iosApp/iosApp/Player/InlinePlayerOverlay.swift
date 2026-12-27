@@ -268,7 +268,7 @@ private struct InlinePlayerView: View {
                         }
                     },
                     perform: {
-                        if !longPressActive {
+                        if !longPressActive && controller.isPlaying {
                             longPressActive = true
                             longPressBaseRate = controller.rate
                             controller.setRate(2.0)

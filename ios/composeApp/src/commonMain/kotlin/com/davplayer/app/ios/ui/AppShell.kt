@@ -209,7 +209,7 @@ private fun TabContent(
 
         AppTab.History -> HistoryTab(
             onResume = { progress ->
-                val target = SourceStore.sourceById(progress.sourceId)
+                val target = SourceStore.resolveSourceForProgress(progress)
                 if (target != null) {
                     onOpenSource(target, parentPathOf(progress.path), progress.path)
                 }

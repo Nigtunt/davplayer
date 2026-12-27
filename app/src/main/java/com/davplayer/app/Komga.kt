@@ -97,6 +97,7 @@ class KomgaClient(baseUrl: String, email: String, pass: String) {
     }
 
     private suspend fun postJson(path: String, body: String): String = withContext(Dispatchers.IO) {
+        AppLog.log("Komga", "POST $base$path")
         val requestBody = body.toRequestBody("application/json; charset=utf-8".toMediaType())
         http.newCall(Request.Builder().url("$base$path").post(requestBody).build()).execute().use { r ->
             if (r.code !in 200..299) throw KomgaHttpException(r.code, "Komga 请求失败: HTTP ${r.code}")
