@@ -41,14 +41,14 @@ if (!hasDavSigning) {
 
 android {
     namespace = "com.davplayer.app"
-    compileSdk = 34
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.davplayer.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 21
-        versionName = "3.4.2"
+        versionCode = 22
+        versionName = "3.4.3"
     }
 
     signingConfigs {
@@ -96,13 +96,19 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
 
-    implementation("androidx.media3:media3-exoplayer:1.4.1")
-    implementation("androidx.media3:media3-ui:1.4.1")
-    implementation("androidx.media3:media3-datasource-okhttp:1.4.1")
+    implementation("androidx.media3:media3-exoplayer:1.11.2")
+    implementation("androidx.media3:media3-ui:1.11.2")
+    implementation("androidx.media3:media3-datasource-okhttp:1.11.2")
     // NextLib 的 FFmpeg 视频软解扩展，用于系统 MediaCodec 不支持的 10bit H.264 等格式
     implementation("com.github.anilbeesetti.nextlib:nextlib-media3ext:0.8.1")
 
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("io.coil-kt:coil-compose:2.6.0")
+}
+
+configurations.all {
+    // Media3 1.11.2 的 Kotlin 模块会传递拉入 kotlin-stdlib 2.2.x；
+    // Media3 本体是纯 Java，这里固定到与 Kotlin 插件一致的 2.0.21，避免升级 Compose 编译器链。
+    resolutionStrategy.force("org.jetbrains.kotlin:kotlin-stdlib:2.0.21")
 }

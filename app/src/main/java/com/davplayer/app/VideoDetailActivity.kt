@@ -352,10 +352,19 @@ class VideoDetailActivity : ComponentActivity() {
             // 其余格式（如未带文件名标记的 10bit）由排在后面的 FFmpeg 兜底。
             val preferFfmpeg = sw && looksLike10Bit(videoTitle)
             val ffmpegFallback = sw && !preferFfmpeg
+            val display = getSystemService(android.hardware.display.DisplayManager::class.java)
+                ?.getDisplay(android.view.Display.DEFAULT_DISPLAY)
+            val displayInfo = if (display != null) {
+                val rates = display.supportedModes.joinToString(",") { "${it.refreshRate.toInt()}Hz" }
+                "refresh=${display.mode.refreshRate}Hz modeId=${display.mode.modeId} supported=[$rates]"
+            } else {
+                "refresh=unknown"
+            }
             AppLog.log(
                 "PLAYER",
                 "init mode=${mode.label} storage=${mode.storage} sw=$sw " +
-                    "preferFfmpeg=$preferFfmpeg ffmpegFallback=$ffmpegFallback title=$videoTitle"
+                    "preferFfmpeg=$preferFfmpeg ffmpegFallback=$ffmpegFallback " +
+                    "media3=1.11.2 $displayInfo title=$videoTitle"
             )
             val renderersFactory = FfmpegRenderersFactory(
                 this,
@@ -374,8 +383,7 @@ class VideoDetailActivity : ComponentActivity() {
             ExoPlayer.Builder(this, renderersFactory)
                 .setLoadControl(
                     DefaultLoadControl.Builder()
-                        .setBufferDurationsMs(20_000, 60_000, 5_000, 10_000)
-                        .setPrioritizeTimeOverSizeThresholds(true)
+                        .setBufferDurationsMs(15_000, 45_000, 2_500, 3_000)
                         .build()
                 )
                 .setMediaSourceFactory(DefaultMediaSourceFactory(dataSource))
