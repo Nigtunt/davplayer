@@ -67,7 +67,7 @@ class KomgaClient(baseUrl: String, email: String, pass: String) {
     val base: String = baseUrl.trim().trimEnd('/')
     private val authHeader: String = Credentials.basic(email, pass)
 
-    /** 带 Basic 认证的 OkHttpClient（用于 Komga API 请求） */
+    /** 带 Basic 认证的 OkHttpClient（也用于 Coil 加载封面/页面图片） */
     val http: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
@@ -75,11 +75,6 @@ class KomgaClient(baseUrl: String, email: String, pass: String) {
         .addInterceptor { chain ->
             chain.proceed(chain.request().newBuilder().header("Authorization", authHeader).build())
         }
-        .build()
-
-    /** 图片专用 OkHttpClient：独立 Dispatcher，避免大量封面请求堵住 API 查询 */
-    val imageHttp: OkHttpClient = http.newBuilder()
-        .dispatcher(okhttp3.Dispatcher())
         .build()
 
     class KomgaHttpException(val code: Int, message: String) : IOException(message)

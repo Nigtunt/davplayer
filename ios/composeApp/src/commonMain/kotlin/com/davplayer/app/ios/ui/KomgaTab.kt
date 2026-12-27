@@ -78,6 +78,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -831,6 +832,7 @@ private fun SeriesListScreen(
     var error by remember { mutableStateOf<String?>(null) }
     var reload by remember { mutableStateOf(0) }
     val scope = rememberCoroutineScope()
+    val focusManager = LocalFocusManager.current
     val gridState = rememberLazyGridState()
 
     LaunchedEffect(client, libraryId, reload, sort) {
@@ -890,7 +892,7 @@ private fun SeriesListScreen(
                 placeholder = { Text("搜索系列", fontSize = 13.sp) },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = { reload++ }),
+                keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus(); reload++ }),
                 shape = RoundedCornerShape(10.dp),
                 modifier = Modifier.weight(1f)
             )

@@ -357,8 +357,14 @@ object SourceStore {
     }
 }
 
+/** 源根路径的规范化 key：根路径 "/" 的 canonicalVideoKey 为空串，这里单独保留为 "/" */
+private fun sourceRootKey(sourceUrl: String): String {
+    val key = canonicalVideoKey(sourceRootPathOf(sourceUrl))
+    return if (key.isEmpty()) "/" else key
+}
+
 internal fun sourceMatchesPath(source: DavSource, path: String): Boolean {
-    val rootKey = canonicalVideoKey(sourceRootPathOf(source.url))
+    val rootKey = sourceRootKey(source.url)
     val targetKey = canonicalVideoKey(path)
     return rootKey.isNotEmpty() && targetKey.isNotEmpty() &&
         (rootKey == "/" || targetKey == rootKey || targetKey.startsWith("$rootKey/"))
@@ -370,7 +376,7 @@ internal fun matchBestSource(
     activeSourceId: String?
 ): DavSource? {
     val matched = sources
-        .map { s -> s to canonicalVideoKey(sourceRootPathOf(s.url)) }
+        .map { s -> s to sourceRootKey(s.url) }
         .filter { (_, rootKey) ->
             rootKey.isNotEmpty() && (canonicalKey == rootKey || canonicalKey.startsWith("$rootKey/") || rootKey == "/")
         }
@@ -386,7 +392,9 @@ internal fun resolveSourceForProgress(
 ): DavSource? {
     val active = sources.firstOrNull { it.id == activeSourceId } ?: sources.firstOrNull()
     if (active != null && sourceMatchesPath(active, progress.path)) return active
-    sources.firstOrNull { it.id == progress.sourceId }?.let { return it }
+    sources.firstOrNull { it.id == progress.sourceId }
+        ?.takeIf { sourceMatchesPath(it, progress.path) }
+        ?.let { return it }
     return matchBestSource(canonicalVideoKey(progress.path), sources, activeSourceId)
         ?: active
         ?: sources.firstOrNull()

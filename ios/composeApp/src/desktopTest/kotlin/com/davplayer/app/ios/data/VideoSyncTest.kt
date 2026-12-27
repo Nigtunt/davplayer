@@ -258,4 +258,46 @@ class VideoSyncTest {
         assertEquals("other", resolveSourceForProgress(syncedOther, sources, activeSourceId = "wan")?.id)
         assertEquals("other", matchBestSource("/media/show/ep02.mkv", sources, activeSourceId = "wan")?.id)
     }
+
+    @Test
+    fun resolveSourceValidatesRecordedRootAndMatchesRootPathSource() {
+        val lan = DavSource("lan", "内网", "http://192.168.1.10:5244/dav/", "u", "p")
+        val wan = DavSource("wan", "远程", "https://dav.example.com/dav/", "u", "p")
+        val other = DavSource("other", "其他", "https://other.example.com/media/", "u", "p")
+        val root = DavSource("root", "根目录", "https://root.example.com/", "u", "p")
+
+        val progress = PlayProgress(
+            sourceId = "lan",
+            path = "/dav/movie/ep01.mkv",
+            name = "ep01.mkv",
+            positionMs = 12_000,
+            durationMs = 60_000,
+            updatedAt = 1_000L
+        )
+
+        // 原 sourceId 存在但 URL 根路径已改（不再匹配历史路径）时，不直接回退到旧源，而是按路径最长匹配
+        val movedLan = lan.copy(url = "http://192.168.1.10:5244/dav2/")
+        assertEquals(
+            "wan",
+            resolveSourceForProgress(progress, listOf(movedLan, wan, other), activeSourceId = "other")?.id
+        )
+        // 原 sourceId 根路径仍匹配时仍正常回退
+        assertEquals(
+            "lan",
+            resolveSourceForProgress(progress, listOf(lan, wan, other), activeSourceId = "other")?.id
+        )
+
+        // 根路径 "/" 的源可匹配任意非空视频路径，但不抢占更具体的长根路径匹配
+        assertTrue(sourceMatchesPath(root, "/movies/a.mkv"))
+        assertEquals("root", matchBestSource("/movies/a.mkv", listOf(root, other), activeSourceId = null)?.id)
+        assertEquals("lan", matchBestSource("/dav/movie/ep01.mkv", listOf(root, lan), activeSourceId = null)?.id)
+        assertEquals(
+            "root",
+            resolveSourceForProgress(
+                progress.copy(sourceId = "deleted", path = "/movies/a.mkv"),
+                listOf(lan, root, other),
+                activeSourceId = "other"
+            )?.id
+        )
+    }
 }

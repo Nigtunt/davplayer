@@ -34,11 +34,13 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
     private var httpPass = ""
     private var desiredRate: Float = 1
     private var pendingSeekMs: Int64 = 0
+    /// 已下发但尚未收到时间回调确认的 seek 目标（秒）；期间保持 currentTime 为该值并暂停周期上报
+    private var issuedSeekTarget: Double?
+    private var seekConfirmDeadline: TimeInterval = 0
     private var coverPath: String?
     private var coverGenerator: AVAssetImageGenerator?
     private var coverToken = 0
     private var playStartedAt: TimeInterval = 0
-    private var lastCoverUpdateAt: TimeInterval = 0
     private var coverInFlight = false
     private var avCoverRetryAfter: TimeInterval = 0
     private var lastReportAt: TimeInterval = 0
@@ -60,15 +62,15 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         httpUser = user
         httpPass = pass
         pendingSeekMs = startMs
+        issuedSeekTarget = nil
         coverPath = nil
         playStartedAt = 0
-        lastCoverUpdateAt = 0
         coverInFlight = false
         avCoverRetryAfter = 0
         coverToken += 1
         coverGenerator?.cancelAllCGImageGeneration()
         coverGenerator = nil
-        lastReportAt = 0
+        lastReportAt = Date().timeIntervalSince1970
         activateAudioSession()
 
         // OpenList/AList 播放网盘文件时会 302 到网盘直链。
@@ -95,7 +97,7 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         coverToken += 1
         coverGenerator?.cancelAllCGImageGeneration()
         coverGenerator = nil
-        // 仅在真正开始播放、续播 seek 完成且时长有效时回写进度，避免提前退出把云端进度覆盖成 0
+        // 仅在真正开始播放、无待下发续播 seek 且时长有效时回写；currentTime 在 seek 确认前保持为目标值
         if playStartedAt > 0 && pendingSeekMs == 0 && duration > 0 {
             onProgress?(currentTime, duration, coverPath)
         }
@@ -120,9 +122,7 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
 
     func seek(to seconds: Double) {
         guard duration > 0 else { return }
-        let target = min(max(seconds, 0), duration)
-        player.time = VLCTime(int: Int32(target * 1000))
-        currentTime = target
+        issueSeek(min(max(seconds, 0), duration))
     }
 
     func setRate(_ value: Double) {
@@ -153,9 +153,10 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         subtitleIndexes = []
         currentSubtitleIndex = -1
         playStartedAt = 0
-        lastCoverUpdateAt = 0
+        issuedSeekTarget = nil
         coverInFlight = false
         avCoverRetryAfter = 0
+        lastReportAt = Date().timeIntervalSince1970
         coverToken += 1
         coverGenerator?.cancelAllCGImageGeneration()
         coverGenerator = nil
@@ -173,7 +174,6 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
             options["http-pwd"] = httpPass
         }
         media.addOptions(options)
-        media.addOption(":no-audio-time-stretch")
 
         player.media = media
         player.play()
@@ -251,7 +251,7 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
             if pendingSeekMs > 0 {
                 let target = Double(pendingSeekMs) / 1000.0
                 pendingSeekMs = 0
-                player.time = VLCTime(int: Int32(target * 1000))
+                issueSeek(target)
             }
         case .paused:
             isBuffering = false
@@ -271,6 +271,13 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         refreshTracks()
     }
 
+    private func issueSeek(_ target: Double) {
+        issuedSeekTarget = target
+        seekConfirmDeadline = Date().timeIntervalSince1970 + 8
+        currentTime = target
+        player.time = VLCTime(int: Int32(target * 1000))
+    }
+
     private func syncTime() {
         // 某些流上 state 回调只停在 buffering，但时间已经在走；以 isPlaying 为准修正 UI 状态
         if player.isPlaying {
@@ -278,39 +285,52 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
             if !isPlaying { isPlaying = true }
         }
 
-        currentTime = max(0, Double(player.time.intValue) / 1000)
         if let length = player.media?.length.intValue, length > 0 {
             duration = Double(length) / 1000
         }
+
+        let now = Date().timeIntervalSince1970
 
         // 有些流不会走到 state=.playing 的 delegate，补一次时间回调里的续播 seek
         if pendingSeekMs > 0 && player.isPlaying {
             let target = Double(pendingSeekMs) / 1000.0
             pendingSeekMs = 0
-            player.time = VLCTime(int: Int32(target * 1000))
+            issueSeek(target)
             PlayerBridge.shared.log(message: "续播：seek \(Int(target))s")
         }
 
-        let now = Date().timeIntervalSince1970
+        // player.time 是缓存值，setTime 后不立即更新；seek 被接近目标的时间回调确认前保持目标进度
+        if let target = issuedSeekTarget {
+            let reported = max(0, Double(player.time.intValue) / 1000)
+            let confirmed = abs(reported - target) <= 3.0 && (target == 0 || reported > 0)
+            if confirmed || now >= seekConfirmDeadline {
+                issuedSeekTarget = nil
+                currentTime = reported
+            } else {
+                currentTime = target
+            }
+        } else {
+            currentTime = max(0, Double(player.time.intValue) / 1000)
+        }
         if player.isPlaying && playStartedAt == 0 {
             playStartedAt = now
         }
         if player.isPlaying {
             refreshCoverIfNeeded(now: now)
         }
-        if player.isPlaying && now - lastReportAt >= 5 {
+        if player.isPlaying && issuedSeekTarget == nil && now - lastReportAt >= 5 {
             lastReportAt = now
             onProgress?(currentTime, duration, coverPath)
         }
     }
 
-    /// 首次在真正开始播放 2.5 秒后截一次封面（避免续播时 seek 未生效、倍速期间抢主线程），
-    /// 不再每 5 秒同步截屏阻塞 GPU。
+    /// 首次在真正开始播放 2.5 秒后生成封面（避免续播时 seek 未生效、倍速期间抢主线程）；
+    /// 成功后不再重复生成，失败则按 avCoverRetryAfter 退避 30 秒后重试。
     private func refreshCoverIfNeeded(now: TimeInterval) {
-        guard !coverInFlight else { return }
-        guard coverPath == nil, lastCoverUpdateAt == 0 else { return }
+        guard !coverInFlight, coverPath == nil else { return }
         guard playStartedAt > 0, now - playStartedAt >= 2.5 else { return }
         guard abs(desiredRate - 1.0) < 0.01 else { return }
+        guard now >= avCoverRetryAfter else { return }
         refreshCover(now: now)
     }
 
@@ -321,7 +341,8 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
         guard let mediaURL, let sourceURL else { return }
         let path = Self.coverFilePath(for: sourceURL)
         let position = coverPosition()
-        lastCoverUpdateAt = now
+        // 先预设失败退避时间；任一分支成功时清零并写入 coverPath，AV 失败时也会刷新该时间
+        avCoverRetryAfter = now + 30
 
         if let rawFrame = captureRenderedFrame() {
             coverInFlight = true
@@ -336,7 +357,7 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
                         self.coverPath = path
                         self.onProgress?(self.currentTime, self.duration, path)
                         PlayerBridge.shared.log(message: "封面已更新（渲染画面）@\(Int(position))s")
-                    } else if Date().timeIntervalSince1970 >= self.avCoverRetryAfter {
+                    } else {
                         self.coverInFlight = true
                         self.generateCoverViaAVFoundation(
                             mediaURL: mediaURL,
@@ -350,10 +371,7 @@ final class VLCPlayerController: NSObject, ObservableObject, VLCMediaPlayerDeleg
             return
         }
 
-        // 渲染画面截不到时用 AVFoundation 兜底；失败后 30 秒内不再重复请求
-        if now < avCoverRetryAfter {
-            return
-        }
+        // 渲染画面截不到时用 AVFoundation 兜底
         coverInFlight = true
         generateCoverViaAVFoundation(
             mediaURL: mediaURL,

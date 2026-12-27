@@ -631,9 +631,16 @@ fun PlayerScreen(
                 Slider(
                     value = sliderValue,
                     valueRange = 0f..dur.toFloat().coerceAtLeast(1f),
-                    onValueChange = { sliderDragging = true; dragValue = it },
+                    onValueChange = {
+                        if (dur > 0L) {
+                            sliderDragging = true
+                            dragValue = it
+                        }
+                    },
                     onValueChangeFinished = {
-                        player.seekTo(dragValue.toLong())
+                        if (sliderDragging && dur > 0L) {
+                            player.seekTo(dragValue.toLong().coerceIn(0L, dur))
+                        }
                         sliderDragging = false
                     },
                     thumb = {
