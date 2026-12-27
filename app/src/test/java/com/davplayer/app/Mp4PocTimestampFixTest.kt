@@ -76,10 +76,27 @@ class Mp4PocTimestampFixTest {
             val count = dis.readInt()
             val samples = (0 until count).map {
                 val len = dis.readInt()
-                ByteArray(len).also { arr -> dis.readFully(arr) }
+                val avcc = ByteArray(len).also { arr -> dis.readFully(arr) }
+                avccToAnnexB(avcc)
             }
             return Fixture(sps, pps, samples)
         }
+    }
+
+    private fun avccToAnnexB(sample: ByteArray): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        var k = 0
+        while (k + 4 <= sample.size) {
+            val nl = ((sample[k].toInt() and 0xFF) shl 24) or
+                ((sample[k + 1].toInt() and 0xFF) shl 16) or
+                ((sample[k + 2].toInt() and 0xFF) shl 8) or
+                (sample[k + 3].toInt() and 0xFF)
+            if (nl <= 0 || k + 4 + nl > sample.size) break
+            out.write(0); out.write(0); out.write(0); out.write(1)
+            out.write(sample, k + 4, nl)
+            k += 4 + nl
+        }
+        return out.toByteArray()
     }
 
     private val expectedFirst16Pocs = intArrayOf(
@@ -153,34 +170,58 @@ class Mp4PocTimestampFixTest {
         val file = java.io.File(path!!)
         assumeTrue(file.exists())
 
-        val extractor = Mp4PocFixExtractor(Mp4Extractor())
+        // 与线上 BundledExtractorsAdapter 一致：通过生产 ExtractorsFactory 创建数组并按 sniff 选择
+        val factory = Mp4PocFixExtractorsFactory()
+        val arr = factory.createExtractors(android.net.FakeUriFactory.create("/test.mp4"), emptyMap())
+        val input = RandomAccessFileInput(file)
+        var extractor: Extractor? = null
+        for (cand in arr) {
+            input.resetPeekPosition()
+            if (cand.sniff(input)) {
+                extractor = cand
+                break
+            }
+        }
+        assertTrue("应选中包装的 MP4 extractor", extractor is Mp4PocFixExtractor)
+        val ex = extractor!!
+        (ex as Mp4PocFixExtractor).recordForTest = true
+        val out = RealRecordingExtractorOutput()
+        val rec = out.videoOutput
+        ex.init(out)
 
-        fun runSegment(label: String, seekUs: Long, sampleLimit: Int) {
-            val input = RandomAccessFileInput(file)
-            val out = RealRecordingExtractorOutput()
-            extractor.init(out)
-            if (seekUs > 0) extractor.seek(0, seekUs)
+        val exCast = ex as Mp4PocFixExtractor
 
+        fun runSegment(label: String, seekUs: Long?, sampleLimit: Int) {
+            if (seekUs != null) {
+                val sm = out.seekMapRef ?: throw AssertionError("SeekMap missing")
+                val sp = sm.getSeekPoints(seekUs).first
+                ex.seek(sp.position, seekUs)
+            }
+            val startIdx = rec.times.size
             val holder = PositionHolder()
             var loops = 0
-            while (out.videoOutput.times.size < sampleLimit && loops < 3_000_000) {
+            while (rec.times.size < startIdx + sampleLimit && loops < 3_000_000) {
                 loops++
-                val r = extractor.read(input, holder)
+                val r = ex.read(input, holder)
                 if (r == Extractor.RESULT_SEEK) {
                     input.seekAbsolute(holder.position)
                 } else if (r == Extractor.RESULT_END_OF_INPUT) {
                     break
                 }
             }
+            val fixer = exCast.fixersForTest.first()
+            val endIdx = rec.times.size
+            val emittedList = fixer.emittedForTest
+            assertTrue("$label 应采集到足够样本，实际 ${endIdx - startIdx}", endIdx - startIdx >= sampleLimit * 0.9)
 
-            val rec = out.videoOutput
-            assertTrue("$label 应采集到足够样本，实际 ${rec.times.size}", rec.times.size >= sampleLimit * 0.9)
-            assertEquals("$label 每样本字节数必须与 sampleMetadata size 一致", 0, rec.mismatchedSizeCount)
+            val emitted = emittedList.subList(startIdx, endIdx)
+            val flags = rec.flags.subList(startIdx, endIdx)
+            val pocs = emitted.map { it.first }
+            val times = emitted.map { it.second }
 
-            // 以关键帧分组，按各样本真实 slice POC 排序模拟 MediaCodec 显示顺序输出，验证时间戳严格递增
             val groups = mutableListOf<MutableList<Int>>()
-            rec.times.indices.forEach { idx ->
-                if (rec.flags[idx] and C.BUFFER_FLAG_KEY_FRAME != 0 || groups.isEmpty()) {
+            times.indices.forEach { idx ->
+                if (flags[idx] and C.BUFFER_FLAG_KEY_FRAME != 0 || groups.isEmpty()) {
                     groups.add(mutableListOf())
                 }
                 groups.last().add(idx)
@@ -188,24 +229,29 @@ class Mp4PocTimestampFixTest {
             var completeGroups = 0
             for (gIdx in groups.indices) {
                 val g = groups[gIdx]
-                if (g.size < 10) continue // 末尾未完整组
-                val byPoc = g.sortedBy { rec.pocs[it] }
+                if (g.size < 10) continue
+                assertTrue("$label 组 $gIdx 所有样本必须解析出有效 POC", g.all { pocs[it] >= 0 })
+                assertEquals("$label 组 $gIdx POC 必须互不相同", g.size, g.map { pocs[it] }.toSet().size)
+
+                val byPoc = g.sortedBy { pocs[it] }
                 for (k in 0 until byPoc.size - 1) {
-                    val a = rec.times[byPoc[k]]
-                    val b = rec.times[byPoc[k + 1]]
-                    assertTrue("$label 组 $gIdx 视觉顺序时间戳非递增：a=$a b=$b", b > a)
+                    val a = times[byPoc[k]]
+                    val b = times[byPoc[k + 1]]
+                    assertTrue("$label 组 $gIdx 视觉顺序时间戳非递增：a=$a b=$b firstEmitted=${emitted.take(20)}", b > a)
                 }
                 completeGroups++
             }
             assertTrue("$label 完整 GOP 组数不足（$completeGroups）", completeGroups >= 3)
+            assertTrue("$label 必须开启 POC 修正", fixer.isFixEnabledForTest)
         }
 
         try {
-            runSegment("从头播放", seekUs = 0L, sampleLimit = 2000)
-            runSegment("seek 到 30 分钟", seekUs = 1_800_000_000L, sampleLimit = 1500)
-            runSegment("seek 到 66 分钟", seekUs = 3_960_000_000L, sampleLimit = 1200)
+            runSegment("从头播放", seekUs = null, sampleLimit = 2000)
+            runSegment("同一实例 seek 到 30 分钟", seekUs = 1_800_000_000L, sampleLimit = 1500)
+            runSegment("同一实例 seek 到 66 分钟", seekUs = 3_960_000_000L, sampleLimit = 1200)
+            assertEquals("所有样本字节数必须与 sampleMetadata size 一致", 0, rec.mismatchedSizeCount)
         } finally {
-            extractor.release()
+            ex.release()
         }
     }
 
@@ -276,6 +322,9 @@ class Mp4PocTimestampFixTest {
         private var headLen = 0
         private var bytesInCurrentSample = 0
         private var pocState: H264PocState? = null
+        val isPocStateNullForTest: Boolean get() = pocState == null
+        var firstSampleHexForTest: String = ""
+        var firstHeadLenForTest: Int = 0
 
         fun digestBytes(): ByteArray = md.digest()
 
@@ -329,6 +378,10 @@ class Mp4PocTimestampFixTest {
             times.add(timeUs)
             sizes.add(size)
             this.flags.add(flags)
+            if (firstSampleHexForTest.isEmpty() && times.isEmpty()) {
+                firstSampleHexForTest = (0 until minOf(24, headLen)).joinToString("") { "%02x".format(sampleHead[it]) }
+                firstHeadLenForTest = headLen
+            }
             pocs.add(pocState?.readPoc(sampleHead, headLen)?.poc ?: -1)
             bytesInCurrentSample = 0
             headLen = 0
@@ -337,6 +390,7 @@ class Mp4PocTimestampFixTest {
 
     private class RealRecordingExtractorOutput : ExtractorOutput {
         val videoOutput = RecordingTrackOutput()
+        var seekMapRef: SeekMap? = null
         private val nullTrack = object : TrackOutput {
             private var written = 0
             override fun format(format: Format) = Unit
@@ -374,7 +428,9 @@ class Mp4PocTimestampFixTest {
             if (type == C.TRACK_TYPE_VIDEO) videoOutput else nullTrack
 
         override fun endTracks() = Unit
-        override fun seekMap(seekMap: SeekMap) = Unit
+        override fun seekMap(seekMap: SeekMap) {
+            seekMapRef = seekMap
+        }
     }
 
     private class RandomAccessFileInput(private val file: java.io.File) : ExtractorInput {

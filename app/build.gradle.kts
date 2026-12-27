@@ -47,8 +47,8 @@ android {
         applicationId = "com.davplayer.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 23
-        versionName = "3.4.4"
+        versionCode = 24
+        versionName = "3.4.5"
     }
 
     signingConfigs {
