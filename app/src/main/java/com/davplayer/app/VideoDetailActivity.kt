@@ -386,7 +386,7 @@ class VideoDetailActivity : ComponentActivity() {
                         .setBufferDurationsMs(15_000, 45_000, 2_500, 3_000)
                         .build()
                 )
-                .setMediaSourceFactory(DefaultMediaSourceFactory(dataSource))
+                .setMediaSourceFactory(DefaultMediaSourceFactory(dataSource, Mp4PocFixExtractorsFactory()))
                 .build()
                 .apply {
                     val exoPlayer = this
