@@ -47,8 +47,8 @@ android {
         applicationId = "com.davplayer.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 22
-        versionName = "3.4.3"
+        versionCode = 23
+        versionName = "3.4.4"
     }
 
     signingConfigs {
@@ -84,6 +84,12 @@ android {
     buildFeatures {
         compose = true
     }
+
+    testOptions {
+        unitTests {
+            isReturnDefaultValues = true
+        }
+    }
 }
 
 dependencies {
@@ -105,6 +111,8 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("io.coil-kt:coil-compose:2.6.0")
+
+    testImplementation("junit:junit:4.13.2")
 }
 
 configurations.all {
