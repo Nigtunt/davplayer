@@ -204,7 +204,36 @@ internal class H264PocState(private val sps: H264PocSpsInfo) {
         val limit = minOf(length, sample.size)
         if (limit < 8) return null
 
-        // 优先按 MP4 4 字节大端 NAL 长度扫描；找不到 slice 再回退 Annex-B 起始码。
+        // Mp4Extractor 送给 TrackOutput 的样本使用 Annex-B 起始码（00 00 01 / 00 00 00 01）。
+        if (startCodeLengthAt(sample, 0, limit) > 0) {
+            var k = 0
+            while (k + 3 <= limit) {
+                val prefix = startCodeLengthAt(sample, k, limit)
+                if (prefix == 0) {
+                    k++
+                    continue
+                }
+                val nalStart = k + prefix
+                if (nalStart >= limit) break
+                var next = limit
+                var j = nalStart + 1
+                while (j + 2 < limit) {
+                    if (startCodeLengthAt(sample, j, limit) > 0) {
+                        next = j
+                        break
+                    }
+                    j++
+                }
+                val nalType = sample[nalStart].toInt() and 0x1F
+                if ((nalType == 1 || nalType == 5) && next - nalStart >= 6) {
+                    return parseSlice(sample, nalStart, next - nalStart)
+                }
+                k = next
+            }
+            return null
+        }
+
+        // 兼容直接传入 AVCC 长度前缀样本的场景（回退）。
         var k = 0
         while (k + 4 <= limit) {
             val nl = ((sample[k].toInt() and 0xFF) shl 24) or
@@ -213,33 +242,20 @@ internal class H264PocState(private val sps: H264PocSpsInfo) {
                 (sample[k + 3].toInt() and 0xFF)
             if (nl <= 0 || k + 4 + nl > limit) break
             val nalType = sample[k + 4].toInt() and 0x1F
-            if (nalType == 1 || nalType == 5) {
+            if ((nalType == 1 || nalType == 5) && nl >= 6) {
                 return parseSlice(sample, k + 4, nl)
             }
             k += 4 + nl
         }
-
-        // Annex-B 回退（仅容错用）
-        var i = 0
-        while (i + 4 < limit) {
-            if (sample[i].toInt() == 0 && sample[i + 1].toInt() == 0) {
-                val prefixLen = when {
-                    sample[i + 2].toInt() == 1 -> 3
-                    i + 3 < limit && sample[i + 2].toInt() == 0 && sample[i + 3].toInt() == 1 -> 4
-                    else -> 0
-                }
-                if (prefixLen > 0 && i + prefixLen < limit) {
-                    val nalType = sample[i + prefixLen].toInt() and 0x1F
-                    if (nalType == 1 || nalType == 5) {
-                        return parseSlice(sample, i + prefixLen, limit - (i + prefixLen))
-                    }
-                    i += prefixLen
-                    continue
-                }
-            }
-            i++
-        }
         return null
+    }
+
+    private fun startCodeLengthAt(b: ByteArray, i: Int, limit: Int): Int {
+        if (i + 3 > limit) return 0
+        if (b[i].toInt() != 0 || b[i + 1].toInt() != 0) return 0
+        if (b[i + 2].toInt() == 1) return 3
+        if (i + 4 <= limit && b[i + 2].toInt() == 0 && b[i + 3].toInt() == 1) return 4
+        return 0
     }
 
     private fun parseSlice(sample: ByteArray, nalHeaderOffset: Int, nalBytes: Int): PocSlice? {
@@ -292,6 +308,8 @@ internal class VideoPocFixTrackOutput(
     // 一旦检测到缺失 ctts 的特征，对该 track 保持修正（跨 seek 保持）
     private var needsFix = false
     internal val isFixEnabledForTest: Boolean get() = needsFix
+    internal var recordForTest = false
+    internal val emittedForTest = ArrayList<Pair<Int, Long>>()
     private var frameDurUs: Double? = null
     private var groupFrameDurUs = 33_366.67
     private var groupAnchorTimeUs: Long? = null
@@ -417,12 +435,25 @@ internal class VideoPocFixTrackOutput(
             }
             lastIncomingTimeUs = timeUs
 
+            // 始终维护当前 GOP 组的线性映射锚点（IDR 锚点让首帧修正值与容器 timeUs 完全一致）。
+            if (slice.isIdr || groupAnchorTimeUs == null) {
+                val gfd = frameDurUs ?: 33_366.67
+                groupFrameDurUs = gfd
+                groupAnchorTimeUs = timeUs - ((slice.poc / 2.0) * gfd).roundToLong()
+            }
+
             if (!needsFix) {
                 val p = prevPoc
                 val pt = prevPocTimeUs
-                // 正常显示时间戳（ctts 正确）与 POC 正相关；容器误用 DTS 作为 PTS 时，
-                // 解码顺序里 timeUs 始终递增但 POC 会随 B 帧出现倒退，二者矛盾即可自检测。
-                if (p != null && pt != null && slice.poc < p && timeUs > pt) {
+                // 规则 A：解码顺序中 timeUs 前进但 POC 倒退（容器误用 DTS 作 PTS，ctts 缺失的典型特征）。
+                val ruleA = p != null && pt != null && slice.poc < p && timeUs > pt
+                // 规则 B：紧跟 IDR 后的非 IDR 帧，其实际容器 timeUs 与 POC 显示顺序线性期望值相差超过 1 帧时长。
+                // 这样第 1 个非 IDR 帧即可检出，避免自检测完成前漏改的首帧在冷启动产生个别乱序。
+                val rank = slice.poc / 2
+                val expected = groupAnchorTimeUs!! + (rank * groupFrameDurUs).roundToLong()
+                val ruleB = !slice.isIdr && rank >= 2 &&
+                    kotlin.math.abs(timeUs - expected) > groupFrameDurUs.toLong()
+                if (ruleA || ruleB) {
                     needsFix = true
                     log("MP4 B 帧缺少单调显示 PTS（疑似无 ctts），启用 POC 时间戳修正")
                 }
@@ -431,18 +462,15 @@ internal class VideoPocFixTrackOutput(
             prevPocTimeUs = timeUs
 
             if (needsFix) {
-                if (slice.isIdr || groupAnchorTimeUs == null) {
-                    val gfd = frameDurUs ?: 33_366.67
-                    groupFrameDurUs = gfd
-                    groupAnchorTimeUs = timeUs - ((slice.poc / 2.0) * gfd).roundToLong()
-                }
                 val rank = slice.poc / 2
                 val corrected = groupAnchorTimeUs!! + (rank * groupFrameDurUs).roundToLong()
+                if (recordForTest) emittedForTest.add(slice.poc to corrected)
                 delegate.sampleMetadata(corrected, flags, size, offset, cryptoData)
                 return
             }
         }
 
+        if (recordForTest) emittedForTest.add((slice?.poc ?: -2) to timeUs)
         delegate.sampleMetadata(timeUs, flags, size, offset, cryptoData)
     }
 
@@ -453,6 +481,8 @@ internal class VideoPocFixTrackOutput(
 
 internal class Mp4PocFixExtractor(private val delegate: Extractor) : Extractor {
     private val fixers = ArrayList<VideoPocFixTrackOutput>()
+    internal var recordForTest = false
+    internal val fixersForTest: List<VideoPocFixTrackOutput> get() = fixers
 
     override fun sniff(input: ExtractorInput): Boolean = delegate.sniff(input)
 
@@ -463,6 +493,7 @@ internal class Mp4PocFixExtractor(private val delegate: Extractor) : Extractor {
                 val real = extractorOutput.track(id, type)
                 if (type == C.TRACK_TYPE_VIDEO) {
                     val f = VideoPocFixTrackOutput(real)
+                    f.recordForTest = recordForTest
                     fixers.add(f)
                     return f
                 }
