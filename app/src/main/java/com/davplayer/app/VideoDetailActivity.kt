@@ -154,11 +154,18 @@ class VideoDetailActivity : ComponentActivity() {
     private var videoTitle = ""
     private var playbackStarted = false
     private var lastCoverCaptureAt = 0L
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var switchingPlayer = false
     private var currentSpeed = 1f
+    private var activeShadowPlayer: ExoPlayer? = null
     private var pendingStartPlayer: ExoPlayer? = null
     private var pendingOldPlayer: ExoPlayer? = null
     private var pendingPlayWhenReady = false
+    private var switchTimeoutRunnable: Runnable? = null
+    private var switchSyncTimeoutRunnable: Runnable? = null
+    private var switchRendezvousPollRunnable: Runnable? = null
+    private var switchFinishFallbackRunnable: Runnable? = null
+    private var oldReleaseRunnable: Runnable? = null
     private var dummySurface: Surface? = null
     private var dummySurfaceTexture: SurfaceTexture? = null
     private val historyStore by lazy { HistoryStore(this) }
@@ -380,12 +387,17 @@ class VideoDetailActivity : ComponentActivity() {
                     }
                 }
             }
+            val loadControl = if (muted) {
+                DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(15_000, 45_000, 1_000, 1_500)
+                    .build()
+            } else {
+                DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(15_000, 45_000, 2_500, 3_000)
+                    .build()
+            }
             ExoPlayer.Builder(this, renderersFactory)
-                .setLoadControl(
-                    DefaultLoadControl.Builder()
-                        .setBufferDurationsMs(15_000, 45_000, 2_500, 3_000)
-                        .build()
-                )
+                .setLoadControl(loadControl)
                 .setMediaSourceFactory(DefaultMediaSourceFactory(dataSource, Mp4PocFixExtractorsFactory()))
                 .build()
                 .apply {
@@ -559,6 +571,19 @@ class VideoDetailActivity : ComponentActivity() {
         dummySurfaceTexture = null
     }
 
+    private fun cancelSwitchCallbacks() {
+        switchTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        switchTimeoutRunnable = null
+        switchSyncTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        switchSyncTimeoutRunnable = null
+        switchRendezvousPollRunnable?.let { mainHandler.removeCallbacks(it) }
+        switchRendezvousPollRunnable = null
+        switchFinishFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        switchFinishFallbackRunnable = null
+        oldReleaseRunnable?.let { mainHandler.removeCallbacks(it) }
+        oldReleaseRunnable = null
+    }
+
     private fun switchDecodeMode(mode: VideoDecodeMode) {
         if (mode == decodeMode.value || switchingPlayer) return
         val old = player ?: return
@@ -571,26 +596,36 @@ class VideoDetailActivity : ComponentActivity() {
             decodeMode.value = mode
             Settings(this).decodeMode = mode.storage
             AppLog.log("PLAYER", "surface switch mode=${mode.label}")
-            Handler(Looper.getMainLooper()).postDelayed({
-                switching.value = false
+            mainHandler.postDelayed({
+                if (!isFinishing && !isDestroyed) switching.value = false
             }, 220L)
             Toast.makeText(this, "解码：${mode.label}", Toast.LENGTH_SHORT).show()
             return
         }
 
         val position = old.currentPosition.coerceAtLeast(0)
+        val duration = old.duration
         val playing = old.isPlaying || old.playWhenReady
         val speed = old.playbackParameters.speed
+        val leadMs = (2_500L * speed).toLong().coerceIn(1_500L, 6_000L)
+        val initialTarget = if (playing && (duration <= 0L || position + leadMs + 2_000L < duration)) {
+            position + leadMs
+        } else {
+            position
+        }
         switchingPlayer = true
         switching.value = true
         playbackError.value = null
         saveHistory()
-        AppLog.log("PLAYER", "prepare switch ${oldMode.label} -> ${mode.label} at ${position}ms")
+        AppLog.log(
+            "PLAYER",
+            "prepare switch ${oldMode.label} -> ${mode.label} at ${position}ms target=${initialTarget}ms"
+        )
 
-        // 先创建并准备目标模式播放器，旧播放器继续播放，准备失败也不会先黑屏。
+        // 未来时间点会合：先让 shadow 在目标未来位置静音待命，旧播放器继续流畅播放。
         val shadow = createPlayer(
             mode = mode,
-            startPosition = position,
+            startPosition = initialTarget,
             playWhenReady = false,
             speed = speed,
             muted = true
@@ -601,72 +636,196 @@ class VideoDetailActivity : ComponentActivity() {
             Toast.makeText(this, "切换 ${mode.label} 失败，继续使用当前解码", Toast.LENGTH_SHORT).show()
             return
         }
+        activeShadowPlayer = shadow
 
+        var syncSeekCount = 0
+        var waitingForRendezvous = false
         var finished = false
-        var timeout: Runnable? = null
+        lateinit var shadowListener: Player.Listener
+
+        fun stopRendezvousPoll() {
+            switchRendezvousPollRunnable?.let { mainHandler.removeCallbacks(it) }
+            switchRendezvousPollRunnable = null
+            waitingForRendezvous = false
+        }
 
         fun failSwitch(reason: String) {
             if (finished) return
             finished = true
-            timeout?.let { Handler(Looper.getMainLooper()).removeCallbacks(it) }
+            shadow.removeListener(shadowListener)
+            stopRendezvousPoll()
+            switchTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+            switchTimeoutRunnable = null
+            switchSyncTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+            switchSyncTimeoutRunnable = null
+            if (activeShadowPlayer === shadow) activeShadowPlayer = null
             switchingPlayer = false
             switching.value = false
             releaseDummySurface()
             shadow.release()
             AppLog.log("PLAYER", "switch failed mode=${mode.label}: $reason")
-            Toast.makeText(this, "切换失败，继续使用当前解码", Toast.LENGTH_SHORT).show()
+            if (!isFinishing && !isDestroyed) {
+                Toast.makeText(this, "切换失败，继续使用当前解码", Toast.LENGTH_SHORT).show()
+            }
         }
 
-        fun finishSwitch() {
+        fun commitSwap() {
             if (finished) return
+            if (isFinishing || isDestroyed) {
+                failSwitch("activity finishing")
+                return
+            }
             finished = true
-            timeout?.let { Handler(Looper.getMainLooper()).removeCallbacks(it) }
-            // 准备期间旧播放器可能已经前进，替换前再对齐一次。
-            val livePosition = old.currentPosition.coerceAtLeast(0)
-            shadow.seekTo(livePosition)
-            shadow.volume = 1f
-            // 关键：先不要启动 shadow。FFmpeg/MediaCodec 需要先拿到新的
-            // PlayerView Surface，否则会在无 surface 时渲染并抛 NPE。
-            // 等 Compose 把新 Surface 接上后再 start。
+            shadow.removeListener(shadowListener)
+            stopRendezvousPoll()
+            switchTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+            switchTimeoutRunnable = null
+            switchSyncTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+            switchSyncTimeoutRunnable = null
+
+            val livePlaying = old.isPlaying || old.playWhenReady
+            val liveSpeed = old.playbackParameters.speed
+            val driftMs = kotlin.math.abs(old.currentPosition - shadow.currentPosition)
+            shadow.playbackParameters = PlaybackParameters(liveSpeed)
+            // 会合切换：交接瞬间绝不调用 shadow.seekTo()，避免触发 HTTP 取消重连与重新缓冲。
+            old.volume = 0f
             old.pause()
-            currentSpeed = speed
+            shadow.volume = 1f
+            shadow.playWhenReady = livePlaying
+
+            currentSpeed = liveSpeed
+            activeShadowPlayer = null
             decodeMode.value = mode
             player = shadow
             pendingStartPlayer = shadow
             pendingOldPlayer = old
-            pendingPlayWhenReady = playing
+            pendingPlayWhenReady = livePlaying
             Settings(this).decodeMode = mode.storage
-            AppLog.log("PLAYER", "switch applied mode=${mode.label} at ${livePosition}ms")
-            // 正常情况下 AndroidView 会立刻回调 onSurfaceReady；这里只是兜底。
-            Handler(Looper.getMainLooper()).postDelayed({
-                startPendingPlayer()
-            }, 700L)
+            AppLog.log(
+                "PLAYER",
+                "switch applied mode=${mode.label} at ${shadow.currentPosition}ms drift=${driftMs}ms"
+            )
+
+            // 正常情况下 AndroidView.update 会立刻把真实 Surface 接给 shadow 并回调 onSurfaceReady。
+            val fallback = Runnable { completePendingSwitch() }
+            switchFinishFallbackRunnable = fallback
+            mainHandler.postDelayed(fallback, 350L)
             Toast.makeText(this, "解码：${mode.label}", Toast.LENGTH_SHORT).show()
         }
 
-        shadow.addListener(object : Player.Listener {
+        fun onShadowReady() {
+            if (finished || waitingForRendezvous) return
+            if (isFinishing || isDestroyed) {
+                failSwitch("activity finishing")
+                return
+            }
+            switchSyncTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+            switchSyncTimeoutRunnable = null
+
+            val livePos = old.currentPosition.coerceAtLeast(0)
+            val livePlaying = old.isPlaying || old.playWhenReady
+            val liveSpeed = old.playbackParameters.speed
+            shadow.playbackParameters = PlaybackParameters(liveSpeed)
+
+            if (!livePlaying) {
+                if (kotlin.math.abs(livePos - shadow.currentPosition) > 300L && syncSeekCount < 1) {
+                    syncSeekCount++
+                    shadow.seekTo(livePos)
+                    val syncTimeout = Runnable { commitSwap() }
+                    switchSyncTimeoutRunnable = syncTimeout
+                    mainHandler.postDelayed(syncTimeout, 1_500L)
+                } else {
+                    commitSwap()
+                }
+                return
+            }
+
+            val aheadMs = shadow.currentPosition - livePos
+            when {
+                aheadMs in 40L..6_000L -> {
+                    waitingForRendezvous = true
+                    var lastPolledOldPos = livePos
+                    val waitDeadline = android.os.SystemClock.elapsedRealtime() + aheadMs + 1_500L
+                    lateinit var poll: Runnable
+                    poll = Runnable {
+                        if (finished || isFinishing || isDestroyed) return@Runnable
+                        val curOldPos = old.currentPosition.coerceAtLeast(0)
+                        val curOldPlaying = old.isPlaying || old.playWhenReady
+                        if (!curOldPlaying) {
+                            stopRendezvousPoll()
+                            onShadowReady()
+                            return@Runnable
+                        }
+                        if (kotlin.math.abs(curOldPos - lastPolledOldPos) > 1_200L) {
+                            stopRendezvousPoll()
+                            onShadowReady()
+                            return@Runnable
+                        }
+                        lastPolledOldPos = curOldPos
+                        if (curOldPos >= shadow.currentPosition - 25L ||
+                            android.os.SystemClock.elapsedRealtime() >= waitDeadline
+                        ) {
+                            stopRendezvousPoll()
+                            commitSwap()
+                            return@Runnable
+                        }
+                        mainHandler.postDelayed(poll, 20L)
+                    }
+                    switchRendezvousPollRunnable = poll
+                    mainHandler.postDelayed(poll, 20L)
+                }
+                aheadMs in -350L..39L -> {
+                    commitSwap()
+                }
+                syncSeekCount < 1 -> {
+                    syncSeekCount++
+                    val retryLeadMs = (1_200L * liveSpeed).toLong().coerceIn(800L, 3_000L)
+                    val dur = old.duration
+                    val nextTarget = if (dur > 0L) {
+                        (livePos + retryLeadMs).coerceAtMost((dur - 1_000L).coerceAtLeast(livePos))
+                    } else {
+                        livePos + retryLeadMs
+                    }
+                    shadow.seekTo(nextTarget)
+                    val syncTimeout = Runnable { commitSwap() }
+                    switchSyncTimeoutRunnable = syncTimeout
+                    mainHandler.postDelayed(syncTimeout, 2_000L)
+                }
+                else -> {
+                    commitSwap()
+                }
+            }
+        }
+
+        shadowListener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
-                if (playbackState == Player.STATE_READY) finishSwitch()
+                if (playbackState == Player.STATE_READY) {
+                    onShadowReady()
+                }
             }
 
             override fun onPlayerError(error: PlaybackException) {
                 failSwitch(error.errorCodeName)
             }
-        })
+        }
+        shadow.addListener(shadowListener)
         if (shadow.playbackState == Player.STATE_READY) {
-            finishSwitch()
+            onShadowReady()
         }
 
-        timeout = Runnable { failSwitch("准备超时") }
-        Handler(Looper.getMainLooper()).postDelayed(timeout!!, 10_000L)
+        val timeout = Runnable { failSwitch("准备超时") }
+        switchTimeoutRunnable = timeout
+        mainHandler.postDelayed(timeout, 10_000L)
     }
 
     private fun onPlayerSurfaceReady() {
-        startPendingPlayer()
+        completePendingSwitch()
     }
 
-    private fun startPendingPlayer() {
+    private fun completePendingSwitch() {
         val target = pendingStartPlayer ?: return
+        switchFinishFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        switchFinishFallbackRunnable = null
         if (player !== target) {
             pendingStartPlayer = null
             pendingOldPlayer?.release()
@@ -676,16 +835,20 @@ class VideoDetailActivity : ComponentActivity() {
             return
         }
         pendingStartPlayer = null
-        releaseDummySurface()
         target.playWhenReady = pendingPlayWhenReady
+        switching.value = false
         AppLog.log("PLAYER", "switch start mode=${decodeMode.value.label}")
         val old = pendingOldPlayer
         pendingOldPlayer = null
-        Handler(Looper.getMainLooper()).postDelayed({
+        oldReleaseRunnable?.let { mainHandler.removeCallbacks(it) }
+        val releaseTask = Runnable {
+            oldReleaseRunnable = null
             old?.release()
+            releaseDummySurface()
             switchingPlayer = false
-            switching.value = false
-        }, 320L)
+        }
+        oldReleaseRunnable = releaseTask
+        mainHandler.postDelayed(releaseTask, 260L)
     }
 
     private fun playingError(error: PlaybackException) {
@@ -876,6 +1039,12 @@ class VideoDetailActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        cancelSwitchCallbacks()
+        activeShadowPlayer?.release()
+        activeShadowPlayer = null
+        pendingOldPlayer?.release()
+        pendingOldPlayer = null
+        pendingStartPlayer = null
         releaseDummySurface()
         player?.release()
         player = null
@@ -1293,10 +1462,11 @@ private fun InlineVideoPlayer(
     }
 
     Box(modifier.background(Color.Black)) {
-        key(decodeMode) {
+        val useTextureView = decodeMode == VideoDecodeMode.HW_COPY
+        key(useTextureView) {
             AndroidView(
                 factory = { ctx ->
-                    val layout = if (decodeMode == VideoDecodeMode.HW_COPY) {
+                    val layout = if (useTextureView) {
                         R.layout.view_player_texture
                     } else {
                         R.layout.view_player_surface
@@ -1306,6 +1476,7 @@ private fun InlineVideoPlayer(
                         useController = false
                         resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                         setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
+                        setKeepContentOnPlayerReset(true)
                         setBackgroundColor(android.graphics.Color.BLACK)
                         isClickable = false
                         isFocusable = false
@@ -1321,9 +1492,12 @@ private fun InlineVideoPlayer(
                             setApplyEmbeddedFontSizes(true)
                             setStyle(CaptionStyleCompat.DEFAULT)
                         }
-                    }.also { onSurfaceReady() }
+                    }
                 },
                 update = { view ->
+                    if (view.player !== player) {
+                        view.player = player
+                    }
                     videoSurface = view.getVideoSurfaceView() as? View
                     onSurfaceReady()
                 },
@@ -1415,21 +1589,17 @@ private fun InlineVideoPlayer(
         }
 
         if (switching) {
-            Box(
-                Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.18f)),
-                contentAlignment = Alignment.Center
+            Surface(
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = 48.dp),
+                color = Color.Black.copy(alpha = 0.72f),
+                shape = RoundedCornerShape(999.dp)
             ) {
-                Surface(
-                    color = Color.Black.copy(alpha = 0.78f),
-                    shape = RoundedCornerShape(10.dp)
-                ) {
-                    Text(
-                        "切换解码中…",
-                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
-                        color = Color.White,
-                        fontSize = 12.sp
-                    )
-                }
+                Text(
+                    "切换解码中…",
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                    color = Color.White,
+                    fontSize = 11.sp
+                )
             }
         }
 

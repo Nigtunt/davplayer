@@ -1,6 +1,6 @@
 # 缺少 `ctts` 的 B 帧 MP4 低帧率掉帧问题：根因与修复方案
 
-> 状态：已解决并发布于 **Android v3.4.5（versionCode 24）**（合并提交 `89387e5`，PR #8）。
+> 状态：v3.4.5（合并提交 `89387e5`，PR #8）已修复缺 `ctts` 坏文件，但随后在 [Issue #9](https://github.com/Nigtunt/davplayer/issues/9) 中确认其自检测存在 P0 误伤回归（会误开于多 GOP / 非 30fps 的正常带 `ctts` B 帧及纯 IPPP 视频）。**已于 Android v3.4.6（versionCode 25）完成 `Mp4PocTimestampFix.kt` 三态重构与回归测试补齐并正式发布。**
 > 中间验证版本 `v3.4.2`、`v3.4.3`、`v3.4.4` 的 GitHub Release 与 tag 已清理。
 
 ---
@@ -157,27 +157,29 @@ correctedTimeUs   = groupAnchorTimeUs + (poc / 2) * groupFrameDurUs
 2. **不改变全局时间轴**：组锚点在 IDR 处对齐（`groupAnchor = timeUs - rank(IDR) × groupFrameDurUs`，IDR 本身 `POC/2` 对应 rank，修正值恰好等于其原容器 `timeUs`）；每组时间槽集合与原容器槽集合相同，组间首尾相接。因此**总时长、`SeekMap`、seek 目标计算以及整体音画同步偏移完全不变**，只在 GOP 组内把槽位还给正确的视觉帧。
 3. **字节流与 flags 原样转发**：样本数据、NAL 起始码格式、`sampleMetadata` 的 `flags` / `size` / `offset` / `cryptoData` 都不改动，解码器收到的是完全正常的媒体流。
 
-`frameDurUs` 的估计：用相邻解码样本容器 `timeUs` 正差值（限定 `1ms..500ms` 过滤 seek）做指数平滑（新值权重 0.2），每帧精度误差远小于 1ms，组内用固定 `groupFrameDurUs` 避免组内步长浮动。
+`frameDurUs` 的估计（v2 重构后）：不再使用易被正常 `ctts` PTS 跳变或偶发抖动污染的 `0.8/0.2` EMA，而是维护最近 `15` 个有效 `stts` 解码步长（`1ms..500ms`）的环形窗口，取**中位数**作为帧时长（未积累样本前优先使用 `format.frameRate`，最后回退 `33_366.67`）。开启修正瞬间立即用当前中位数回溯重算首组 `groupFrameDurUs` 与锚点，避免 60fps 首组被按 30fps 拉长近 2 倍。
 
-### 4.5 自检测（不误伤正常视频）与跨 seek 处理
+### 4.5 自检测重构（修复 Issue #9 P0 误伤）与跨 seek 处理
 
-`needsFix` 一旦对该 track 判定为 `true` 就保持 `true`（跨 seek 保持），在判定前仅当满足以下任一规则才开启：
+> **勘误（v3.4.5 旧结论作废）**：v3.4.5 曾声称旧规则 A/B「对正常 `ctts` 文件不会误触发」，该结论**不成立**。旧规则 A 未排除 IDR 处的 POC 归零，会在第 2 个 IDR 处误开（波及带 `ctts` 的 B 帧视频与纯 IPPP 视频）；旧规则 B + 冻结 30fps 初始值会在 60fps 首帧、24/25fps 第 5–6 帧误开，且正常 B 帧 PTS 跳变会污染 EMA。
 
-- **规则 A（POC 与容器时间反向）**：
-  上一个解码样本满足 `slice.poc < prevPoc && timeUs > prevTimeUs`。
-  若容器 `timeUs` 是真实显示 PTS，它与 `POC` 必然正相关（同增同减）；只有误用解码时间作 PTS 时，才会出现 `timeUs` 递增但 `POC` 倒退的矛盾。对正常 `ctts` 文件不会误触发。
-- **规则 B（首个非 IDR 帧与 POC 线性期望偏离超 1 帧时长）**：
-  非 IDR 且 `rank >= 2` 时，计算 `expected = groupAnchor + rank × groupFrameDurUs`，若 `|timeUs - expected| > groupFrameDurUs`（约 33ms）则触发。
-  本缺陷文件第 1 个非 IDR 帧（`rank = 4`，期望约 `133ms`，容器给了 `33ms`）偏差约 `100ms`，在第 1 个非 IDR 帧即触发；而第 0 帧 IDR 的修正时间本来就等于容器 `timeUs`（锚点性质），所以**冷启动从第 0 帧起就没有漏改的残余样本**。正常 `ctts` 文件该偏差仅为微秒级舍入，远小于 33ms 阈值，不会误触发。
+重构后的 `VideoPocFixTrackOutput` 采用三态非对称自检测状态机（`UNDECIDED` → `PASSTHROUGH_VALID` / `FIX_MISSING_CTTS`）：
 
-`onSeek()`（由 `Mp4PocFixExtractor.seek` 调用）重置：
-`prevPoc`、`prevPocTimeUs`、`lastIncomingTimeUs`、`groupAnchorTimeUs`、`sampleAccumLen` 以及 `H264PocState` 的 `prevLsb/prevMsb`；**保留 `needsFix` 和全局 `frameDurUs` 估计**。
-因此 seek 到任意关键帧后，从第一个 IDR 起所有样本都按新锚点修正，无需等 3 帧再检测。
+- **判正常（一票否决锁存 `PASSTHROUGH_VALID`）**：未 `onSeek()` 的连续样本中，一旦出现容器 `timeUs < lastIncomingTimeUs`（PTS 倒退），说明容器存在有效 `ctts`。立即锁存 `PASSTHROUGH_VALID`、刷出暂存样本、释放全部缓冲，后续全片**零拷贝直通**。
+  - 注意：不能用「POC 与 `timeUs` 同向」作为正常锁存信号，因为缺 `ctts` 坏文件在解码顺序中同样存在大量同向非 IDR 帧对（如 `2→6`、`6→16`）。
+- **判坏（开启 `FIX_MISSING_CTTS`）**：仅当同一 GOP 内相邻**非 IDR / 非关键帧**样本满足 `slice.poc < prevNonIdrPoc && timeUs > prevNonIdrTimeUs` 时开启（遇到 IDR 或 `C.BUFFER_FLAG_KEY_FRAME` 重置上一非 IDR 记录，兼容 Open-GOP）。已废弃旧规则 B。
+- **冷启动零漏改（有界单样本暂存）**：仅在 `UNDECIDED`（前 16 个样本窗口）且发生 POC 前跳（说明后方存在 B 帧重排）时暂存最多 1 个样本；一旦判定、遇到 `RESULT_END_OF_INPUT`、`format()` 变化、加密样本（`cryptoData != null`）或超出 8MB 上限时立即刷出并切回直通。纯 IPPP 不发生 POC 跳跃，全程零延迟。
+- **动态 `pocStep` 与 Annex-B SPS 查找**：默认 `pocStep = 2`，遇奇数 POC 自动切为 `1` 并重算锚点（避免非 2 步长编码器出现重复时间戳）；`findSpsInInitData` 先跳过 Annex-B 起始码再判断 NAL 类型 `== 7`。
+- **其他稳态与契约修复**：仅在需要解析 POC 时读取样本前 64KB（超过后零拷贝直通）；`readPoc()` 遇到 slice NAL 后仅扫描前 96 字节；最小 slice NAL 长度放宽至 3 字节以兼容极小 skip slice；补齐 `DataReader` EOF 契约与 `RbspBitReader` 去防竞争字节越界保护。
+
+`onSeek()`（由 `Mp4PocFixExtractor.seek` 调用）丢弃暂存样本并重置：
+`prevNonIdrPoc`、`prevNonIdrTimeUs`、`prevPocInGop`、`lastIncomingTimeUs`、`groupAnchorTimeUs`、`groupAnchorSampleTimeUs`、`groupAnchorSamplePoc`、`headerPeekLen` 以及 `H264PocState` 的 `prevLsb/prevMsb`；**保留判定状态 `mode`、`pocStep` 与 `stts` 中位数窗口**。
+因此 seek 到任意关键帧后，从第一个 IDR 起所有样本都按新锚点修正（或继续零拷贝直通）。
 
 修正开启时写一条应用内日志，便于现场核查：
 
 ```
-[CODEC] MP4 B 帧缺少单调显示 PTS（疑似无 ctts），启用 POC 时间戳修正
+[CODEC] MP4 B 帧缺少单调显示 PTS（疑似无 ctts），启用 POC 时间戳修正 (frameDurUs=..., pocStep=...)
 ```
 
 ---
@@ -195,16 +197,22 @@ correctedTimeUs   = groupAnchorTimeUs + (poc / 2) * groupFrameDurUs
 
 ### 5.2 测试内容与防空转设计
 
-5 个测试方法：
+共 11 个测试方法（含 1 个需本地样本环境变量的端到端测试）：
 
 1. `spsParserExtractsPocParameters`：验证 SPS POC 参数解析（`log2_max_poc_lsb_minus4 = 2` 等）。
 2. `slicePocParserMatchesExpectedSequence`：对 Annex-B fixture 样本验证 POC 序列精确等于 `[0, 8, 4, 2, 6, 16, 12, 10, 14, 24, 20, 18, 22, 32, 28, 26]`。
-3. `normalCttsTimestampsPassThroughUnchangedAndBytesIntact`：正常 `ctts` 时间戳输入时 `isFixEnabledForTest == false`，输出 `timeUs` 与输入完全一致，SHA-256 证明字节流 0 改动。
-4. `brokenMissingCttsFixesSeekedGroupsMonotonicallyInVisualOrder`：缺陷时间戳下自检测开启、字节完整，`onSeek()` 后整组视觉顺序（按期望 POC 排序）`timeUs` 严格递增。
-5. `endToEndRealMp4ExtractorProducesMonotonicVisualTimestampsAndExactSizes`（集成测试）：
-   - 直接通过**生产 `Mp4PocFixExtractorsFactory` + `sniff` 选择 extractor** 包装真实 `Mp4Extractor`；
-   - 在本机原 MP4 文件上从 0 分钟播放，并通过 `SeekMap.getSeekPoints(timeUs).first.position` 真实 seek 到 **30 分钟、66 分钟**（同一 extractor 实例连续 `seek`）；
-   - 对每个完整 GOP 断言：所有样本 POC ≥ 0、组内 POC 数量 == 去重后数量（互不相同，**杜绝 `-1` 全等导致的空转断言**）、按 POC 排序后的 `timeUs` 严格递增；同时验证所有样本实际转发字节数与 `sampleMetadata` 的 `size` 完全一致（`mismatchedSizeCount == 0`）。
+3. `normalCttsTimestampsPassThroughUnchangedAndBytesIntact`：正常 `ctts` 时间戳输入时未开启修正且锁存 `PASSTHROUGH_VALID`，输出 `timeUs` 与输入完全一致，SHA-256 证明字节流 0 改动。
+4. `normalCttsMultiGopPassesThroughUnchangedAcrossFramerates`：3 个完整闭合 GOP × **30 / 60 / 25 / 24fps** 正常 `ctts` B 帧，断言全部锁存直通、时间戳与字节完全不变。
+5. `normalPureIpppMultiGopCfrAndVfrNeverTriggersFix`：3 个 GOP × 16 帧纯 IPPP（**60fps CFR** 与 **20–60ms VFR**），断言永不误触发、时间戳与字节完全不变。
+6. `brokenMissingCttsFixesSeekedGroupsMonotonicallyInVisualOrder`：缺陷时间戳下自检测开启、字节完整，`onSeek()` 后整组视觉顺序（按期望 POC 排序）`timeUs` 严格递增。
+7. `brokenMissingCttsMultiGopFixesAllFrameratesWithoutCrossGopOverlap`：3 个完整闭合 GOP × **60 / 24 / 25 / 29.97fps** 坏文件，断言含冷启动首组在内每组视觉顺序严格递增且**跨 GOP 首尾无重叠**。
+8. `brokenMissingCttsOddPocStepFixesWithoutDuplicateTimestamps`：合成 `pocStep = 1` 坏文件，断言自动适配步长、无重复时间戳且跨 GOP 无重叠。
+9. `undecidedPendingSampleFlushesOnEndOfInput`：验证冷启动暂存样本在 EOF 时完整刷出且字节无损。
+10. `annexBInitDataWithPpsBeforeSpsStillParsesSps`：验证 PPS 在前且带 Annex-B 起始码的 `initializationData` 仍正确定位 SPS 并修正。
+11. `endToEndRealMp4ExtractorProducesMonotonicVisualTimestampsAndExactSizes`（集成测试）：
+    - 直接通过**生产 `Mp4PocFixExtractorsFactory` + `sniff` 选择 extractor** 包装真实 `Mp4Extractor`；
+    - 在本机原 MP4 文件上从 0 分钟播放，并通过 `SeekMap.getSeekPoints(timeUs).first.position` 真实 seek 到 **30 分钟、66 分钟**（同一 extractor 实例连续 `seek`）；
+    - 对每个完整 GOP 断言：所有样本 POC ≥ 0、组内 POC 数量 == 去重后数量（互不相同，**杜绝 `-1` 全等导致的空转断言**）、按 POC 排序后的 `timeUs` 严格递增且相邻完整 GOP 互不重叠；同时验证所有样本实际转发字节数与 `sampleMetadata` 的 `size` 完全一致（`mismatchedSizeCount == 0`）。
 
 ### 5.3 运行命令
 
@@ -242,8 +250,10 @@ POC_TEST_MP4="D:/download/xxx.mp4" ./gradlew :app:testDebugUnitTest
 
 - **支持的 POC 类型范围**：当前只在 SPS `pic_order_cnt_type == 0` 且 `frame_mbs_only_flag == 1`（逐行帧、非隔行 Type 0 POC，最常见格式）下启用修正。其他 POC 类型（Type 1 / Type 2）或隔行扫描文件 `pocState` 保持 `null`，原样透传容器时间戳（行为与未加本功能前一致，不会引入新错误；若后续遇到这类坏封装再扩展对应规范分支）。
 - **容器范围**：只包装 `Mp4Extractor`（非分片 MP4，WebDAV 渐进式播放走的正是它）；`FragmentedMp4Extractor`（fMP4 / DASH 分片）未包装。
+- **iOS 端说明**：MobileVLCKit 播放 MP4 默认走 VLC 自有 MP4 demuxer 且 H.264 默认优先 VideoToolbox 硬解，未经 iOS 真机实测坏文件前不能假定「天然不受影响」。
 - **资源与开销**：
-  - 解码器/渲染/网络零额外请求；只在样本字节已读后读取首个 slice NAL 前几十字节做位运算；
-  - 样本字节累计缓冲有上限（默认预分配 256KB，`MAX_ACCUM_BYTES = 4MB` 封顶）；
-  - 测试验证用的 `(poc, timeUs)` 列表记录默认关闭（`recordForTest = false`），线上每帧只多一次布尔判断，无额外对象分配。
+  - 解码器/渲染/网络零额外请求；
+  - 正常视频在锁存 `PASSTHROUGH_VALID` 后立即释放全部缓冲，稳态**零拷贝直通**；
+  - 修正态（`FIX_MISSING_CTTS`）仅拷贝样本前 64KB 用于查找 slice NAL，且找到 slice NAL 后仅扫描前 96 字节；冷启动暂存仅限判定窗口内且上限 8MB（最多暂存 1 个 POC 跳跃样本）；
+  - 测试验证用的 `(poc, timeUs)` 列表记录默认关闭（`recordForTest = false`），线上无额外对象分配。
 - **文件本身的根治建议**：这是上游封装工具写坏 `ctts` 导致的问题。如果需要让文件在其他播放器上也正常硬解，可以用能按解码器重排时间戳正确生成 `ctts` 的工具重新封装/转码。注意：**简单 `ffmpeg -i in.mp4 -c copy out.mp4` 通常修不好**（流拷贝沿用解封装读到的错误 PTS/DTS），不能靠纯 `-c copy` 直接补表。App 内已做自动兼容，用户无需手动处理文件。

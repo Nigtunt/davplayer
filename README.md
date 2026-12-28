@@ -2,7 +2,7 @@
 
 **WebDAV 视频播放器 + Komga 漫画阅读器**（Android & iOS），可配合 OpenList / Alist 等 WebDAV 服务与 [Komga](https://komga.org/) 漫画服务器使用。
 
-当前 Android 版本：**v3.4.5（versionCode 24）** · [下载 APK](https://github.com/Nigtunt/davplayer/releases/latest)
+当前 Android 版本：**v3.4.6（versionCode 25）** · [下载 APK](https://github.com/Nigtunt/davplayer/releases/latest)
 
 ---
 

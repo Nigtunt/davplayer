@@ -14,6 +14,7 @@ import androidx.media3.extractor.SeekMap
 import androidx.media3.extractor.TrackOutput
 import androidx.media3.extractor.mp4.Mp4Extractor
 import androidx.media3.extractor.text.SubtitleParser
+import java.io.EOFException
 import kotlin.math.roundToLong
 
 /**
@@ -21,11 +22,15 @@ import kotlin.math.roundToLong
  * MediaCodec 按真实显示顺序（由 H.264 POC 决定）输出帧，但携带的是输入端容器 PTS，
  * 导致输出帧时间戳非单调 → ExoPlayer 持续主动丢帧（软解、硬解都会低帧率）。
  *
- * 本包装层在样本写入时解析 slice 的 PicOrderCnt（POC，零额外网络读取），在 sampleMetadata 时
- * 按「组内 IDR 时间锚点 + (POC/2) × 帧时长」还原真实显示时间戳：
- * - 每个 GOP 组内修正后时间戳集合与原容器时间槽集合一致，不改变总时长、seek map 与整体音画偏移；
- * - 对 POC 是严格递增线性函数，解码器按显示顺序输出时时间戳天然严格单调；
- * - 仅在检测到「POC 倒退但 timeUs 前进」的矛盾时开启，正常带 ctts 或无 B 帧的 MP4 原样透传。
+ * 本包装层采用三态非对称自检测状态机（UNDECIDED → PASSTHROUGH_VALID / FIX_MISSING_CTTS）：
+ * 1. 判正常（一票否决锁存）：未 seek 的连续样本中一旦出现容器 PTS 倒退（timeUs < lastIncomingTimeUs），
+ *    立即锁存 PASSTHROUGH_VALID，释放缓冲并永久零拷贝直通。
+ * 2. 判坏（开启修正）：同一 GOP 内相邻非 IDR 样本出现「POC 倒退但 timeUs 前进」时开启修正，
+ *    不再使用会误伤多 GOP / 非 30fps / 纯 IPPP 视频的旧规则 B。
+ * 3. 冷启动零漏改：仅在 UNDECIDED 且发生 POC 前跳时暂存最多 1 个样本；一旦判定、EOF、format 变化或
+ *    seek 时立即释放/丢弃，稳态零额外延迟。
+ * 4. 帧时长估测：使用最近有效 stts 解码步长的中位数替代 EMA，开启修正瞬间回溯重算首组锚点，
+ *    并动态适配 pocStep（默认 2，见奇数 POC 自动切为 1）。
  */
 
 internal data class H264PocSpsInfo(
@@ -40,21 +45,24 @@ internal object H264SpsPocParser {
         100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135
     )
 
+    fun startCodeLengthAt(b: ByteArray, offset: Int, limit: Int = b.size): Int {
+        if (offset + 3 > limit) return 0
+        if (b[offset].toInt() != 0 || b[offset + 1].toInt() != 0) return 0
+        if (b[offset + 2].toInt() == 1) return 3
+        if (offset + 4 <= limit && b[offset + 2].toInt() == 0 && b[offset + 3].toInt() == 1) return 4
+        return 0
+    }
+
+    fun isSpsNal(bytes: ByteArray): Boolean {
+        val start = startCodeLengthAt(bytes, 0, bytes.size)
+        return start < bytes.size && (bytes[start].toInt() and 0x1F) == 7
+    }
+
     fun parse(spsBytes: ByteArray): H264PocSpsInfo? = runCatching {
         if (spsBytes.isEmpty()) return null
-        var start = 0
-        if (spsBytes.size >= 4 && spsBytes[0].toInt() == 0 && spsBytes[1].toInt() == 0 &&
-            spsBytes[2].toInt() == 0 && spsBytes[3].toInt() == 1
-        ) {
-            start = 4
-        } else if (spsBytes.size >= 3 && spsBytes[0].toInt() == 0 &&
-            spsBytes[1].toInt() == 0 && spsBytes[2].toInt() == 1
-        ) {
-            start = 3
-        }
-        if (start < spsBytes.size && (spsBytes[start].toInt() and 0x1F) == 7) {
-            start += 1 // strip NAL header byte 0x67
-        }
+        var start = startCodeLengthAt(spsBytes, 0, spsBytes.size)
+        if (start >= spsBytes.size || (spsBytes[start].toInt() and 0x1F) != 7) return null
+        start += 1 // strip NAL header byte (0x67 / nal_unit_type == 7)
         if (start >= spsBytes.size) return null
 
         val br = RbspBitReader(spsBytes, start, spsBytes.size)
@@ -63,9 +71,12 @@ internal object H264SpsPocParser {
         br.u(8) // level_idc
         br.ue() // seq_parameter_set_id
 
+        var separateColourPlane = false
         if (profileIdc in HIGH_PROFILES) {
             val chromaFormatIdc = br.ue()
-            if (chromaFormatIdc == 3) br.u(1)
+            if (chromaFormatIdc == 3) {
+                separateColourPlane = br.u(1) == 1
+            }
             br.ue() // bit_depth_luma_minus8
             br.ue() // bit_depth_chroma_minus8
             br.u(1) // qpprime_y_zero_transform_bypass_flag
@@ -102,12 +113,13 @@ internal object H264SpsPocParser {
         br.ue() // pic_height_in_map_units_minus1
         val frameMbsOnlyFlag = br.u(1)
 
-        if (log2MaxFrameNumMinus4 !in 0..16) return null
+        if (br.overflow) return null
+        if (log2MaxFrameNumMinus4 !in 0..12) return null
         if (picOrderCntType == 0 && log2MaxPocLsbMinus4 !in 0..12) return null
 
         val pocLsbBits = log2MaxPocLsbMinus4 + 4
         H264PocSpsInfo(
-            supported = picOrderCntType == 0 && frameMbsOnlyFlag == 1,
+            supported = picOrderCntType == 0 && frameMbsOnlyFlag == 1 && !separateColourPlane,
             frameNumBits = log2MaxFrameNumMinus4 + 4,
             pocLsbBits = pocLsbBits,
             maxPicOrderCntLsb = if (picOrderCntType == 0) 1 shl pocLsbBits else 0
@@ -136,6 +148,8 @@ internal class RbspBitReader(
     private val rbsp: ByteArray
     private val bitLength: Int
     private var pos = 0
+    var overflow: Boolean = false
+        private set
 
     init {
         val safeStart = start.coerceIn(0, source.size)
@@ -147,6 +161,7 @@ internal class RbspBitReader(
             if (i + 2 < safeEnd && source[i].toInt() == 0 && source[i + 1].toInt() == 0 &&
                 source[i + 2].toInt() == 3
             ) {
+                if (w + 1 >= out.size) break
                 out[w++] = 0
                 out[w++] = 0
                 i += 3
@@ -161,6 +176,7 @@ internal class RbspBitReader(
     fun u(n: Int): Int {
         if (n <= 0) return 0
         if (n > 31 || pos + n > bitLength) {
+            overflow = true
             pos = bitLength
             return 0
         }
@@ -176,9 +192,12 @@ internal class RbspBitReader(
 
     fun ue(): Int {
         var zeros = 0
-        while (zeros < 31 && u(1) == 0) zeros++
+        while (!overflow && zeros < 31 && u(1) == 0) zeros++
+        if (overflow || zeros >= 30) {
+            overflow = true
+            return 0
+        }
         if (zeros == 0) return 0
-        if (zeros >= 30) return 0
         return ((1 shl zeros) - 1) + u(zeros)
     }
 
@@ -202,31 +221,47 @@ internal class H264PocState(private val sps: H264PocSpsInfo) {
 
     fun readPoc(sample: ByteArray, length: Int): PocSlice? {
         val limit = minOf(length, sample.size)
-        if (limit < 8) return null
+        if (limit < 6) return null
 
         // Mp4Extractor 送给 TrackOutput 的样本使用 Annex-B 起始码（00 00 01 / 00 00 00 01）。
-        if (startCodeLengthAt(sample, 0, limit) > 0) {
+        if (H264SpsPocParser.startCodeLengthAt(sample, 0, limit) > 0) {
             var k = 0
             while (k + 3 <= limit) {
-                val prefix = startCodeLengthAt(sample, k, limit)
+                val prefix = H264SpsPocParser.startCodeLengthAt(sample, k, limit)
                 if (prefix == 0) {
                     k++
                     continue
                 }
                 val nalStart = k + prefix
                 if (nalStart >= limit) break
+                val nalType = sample[nalStart].toInt() and 0x1F
+                if (nalType == 1 || nalType == 5) {
+                    // 仅需检查 slice header 前 ~96 字节，避免对数 MB 的关键帧做全量扫描。
+                    val scanEnd = minOf(limit, nalStart + SLICE_HEADER_SCAN_BYTES)
+                    var next = scanEnd
+                    var j = nalStart + 1
+                    while (j + 2 < scanEnd) {
+                        if (H264SpsPocParser.startCodeLengthAt(sample, j, scanEnd) > 0) {
+                            next = j
+                            break
+                        }
+                        j++
+                    }
+                    val nalLen = next - nalStart
+                    if (nalLen >= MIN_SLICE_NAL_BYTES) {
+                        return parseSlice(sample, nalStart, nalLen)
+                    }
+                    k = next
+                    continue
+                }
                 var next = limit
                 var j = nalStart + 1
                 while (j + 2 < limit) {
-                    if (startCodeLengthAt(sample, j, limit) > 0) {
+                    if (H264SpsPocParser.startCodeLengthAt(sample, j, limit) > 0) {
                         next = j
                         break
                     }
                     j++
-                }
-                val nalType = sample[nalStart].toInt() and 0x1F
-                if ((nalType == 1 || nalType == 5) && next - nalStart >= 6) {
-                    return parseSlice(sample, nalStart, next - nalStart)
                 }
                 k = next
             }
@@ -242,7 +277,7 @@ internal class H264PocState(private val sps: H264PocSpsInfo) {
                 (sample[k + 3].toInt() and 0xFF)
             if (nl <= 0 || k + 4 + nl > limit) break
             val nalType = sample[k + 4].toInt() and 0x1F
-            if ((nalType == 1 || nalType == 5) && nl >= 6) {
+            if ((nalType == 1 || nalType == 5) && nl >= MIN_SLICE_NAL_BYTES) {
                 return parseSlice(sample, k + 4, nl)
             }
             k += 4 + nl
@@ -250,22 +285,14 @@ internal class H264PocState(private val sps: H264PocSpsInfo) {
         return null
     }
 
-    private fun startCodeLengthAt(b: ByteArray, i: Int, limit: Int): Int {
-        if (i + 3 > limit) return 0
-        if (b[i].toInt() != 0 || b[i + 1].toInt() != 0) return 0
-        if (b[i + 2].toInt() == 1) return 3
-        if (i + 4 <= limit && b[i + 2].toInt() == 0 && b[i + 3].toInt() == 1) return 4
-        return 0
-    }
-
     private fun parseSlice(sample: ByteArray, nalHeaderOffset: Int, nalBytes: Int): PocSlice? {
-        if (nalBytes < 6) return null
+        if (nalBytes < MIN_SLICE_NAL_BYTES || !sps.supported) return null
         val firstByte = sample[nalHeaderOffset].toInt()
         val nalType = firstByte and 0x1F
         val nalRefIdc = (firstByte ushr 5) and 3
         val isIdr = nalType == 5
 
-        val rbspEnd = minOf(sample.size, nalHeaderOffset + nalBytes, nalHeaderOffset + 90)
+        val rbspEnd = minOf(sample.size, nalHeaderOffset + nalBytes, nalHeaderOffset + SLICE_HEADER_SCAN_BYTES)
         val br = RbspBitReader(sample, nalHeaderOffset + 1, rbspEnd, rbspScratch)
         br.ue() // first_mb_in_slice
         br.ue() // slice_type
@@ -273,8 +300,8 @@ internal class H264PocState(private val sps: H264PocSpsInfo) {
         br.u(sps.frameNumBits)
         if (isIdr) br.ue() // idr_pic_id
 
-        if (!sps.supported) return null
         val lsb = br.u(sps.pocLsbBits)
+        if (br.overflow) return null
         val maxLsb = sps.maxPicOrderCntLsb
 
         if (isIdr) {
@@ -295,6 +322,11 @@ internal class H264PocState(private val sps: H264PocSpsInfo) {
         }
         return PocSlice(poc, isIdr)
     }
+
+    companion object {
+        private const val MIN_SLICE_NAL_BYTES = 3
+        private const val SLICE_HEADER_SCAN_BYTES = 96
+    }
 }
 
 internal class VideoPocFixTrackOutput(
@@ -302,33 +334,77 @@ internal class VideoPocFixTrackOutput(
     private val log: (String) -> Unit = { AppLog.log("CODEC", it) }
 ) : TrackOutput {
 
+    private enum class Mode {
+        UNDECIDED,
+        PASSTHROUGH_VALID,
+        FIX_MISSING_CTTS
+    }
+
+    private class PendingSample(
+        val bytes: ByteArray,
+        val byteLen: Int,
+        val poc: Int,
+        val timeUs: Long,
+        val flags: Int,
+        val size: Int,
+        val offset: Int,
+        val cryptoData: TrackOutput.CryptoData?
+    )
+
     private var sps: H264PocSpsInfo? = null
     private var pocState: H264PocState? = null
+    private var mode = Mode.UNDECIDED
 
-    // 一旦检测到缺失 ctts 的特征，对该 track 保持修正（跨 seek 保持）
-    private var needsFix = false
-    internal val isFixEnabledForTest: Boolean get() = needsFix
+    internal val isFixEnabledForTest: Boolean get() = mode == Mode.FIX_MISSING_CTTS
+    internal val isValidCttsLatchedForTest: Boolean get() = mode == Mode.PASSTHROUGH_VALID
     internal var recordForTest = false
     internal val emittedForTest = ArrayList<Pair<Int, Long>>()
-    private var frameDurUs: Double? = null
-    private var groupFrameDurUs = 33_366.67
-    private var groupAnchorTimeUs: Long? = null
-    private var lastIncomingTimeUs: Long? = null
-    private var prevPoc: Int? = null
-    private var prevPocTimeUs: Long? = null
 
-    private var sampleAccum = ByteArray(262144)
-    private var sampleAccumLen = 0
-    private var chunkBuf = ByteArray(262144)
+    private var formatFrameDurUs: Double? = null
+    private val sttsDeltas = LongArray(DELTA_WINDOW_SIZE)
+    private var sttsDeltaCount = 0
+    private var sttsDeltaCursor = 0
+
+    private var pocStep = 2
+    private var groupFrameDurUs = DEFAULT_FRAME_DUR_US
+    private var groupAnchorTimeUs: Long? = null
+    private var groupAnchorSampleTimeUs: Long? = null
+    private var groupAnchorSamplePoc = 0
+
+    private var lastIncomingTimeUs: Long? = null
+    private var prevNonIdrPoc: Int? = null
+    private var prevNonIdrTimeUs: Long? = null
+    private var prevPocInGop: Int? = null
+    private var undecidedSamplesSeen = 0
+
+    // 冷启动检测期单样本暂存（仅在 UNDECIDED 且尚未完成判定前使用）
+    private var pendingSample: PendingSample? = null
+    private var stagingCurrentSample = false
+    private var stagingBuf: ByteArray? = null
+    private var stagingLen = 0
+
+    // 稳态流式读取样本头（仅在需要解析 POC 时分配，上限 64KB）
+    private var headerPeekBuf: ByteArray? = null
+    private var headerPeekLen = 0
+    private var chunkBuf: ByteArray? = null
     private val chunkParsable = ParsableByteArray()
 
     fun onSeek() {
-        prevPoc = null
-        prevPocTimeUs = null
+        discardPendingAndStaging()
+        headerPeekLen = 0
         lastIncomingTimeUs = null
+        prevNonIdrPoc = null
+        prevNonIdrTimeUs = null
+        prevPocInGop = null
         groupAnchorTimeUs = null
-        sampleAccumLen = 0
+        groupAnchorSampleTimeUs = null
+        groupAnchorSamplePoc = 0
         pocState?.reset()
+    }
+
+    fun onEndOfInput() {
+        flushPending(useCorrectedTime = mode == Mode.FIX_MISSING_CTTS)
+        discardStaging()
     }
 
     override fun durationUs(durationUs: Long) {
@@ -336,15 +412,30 @@ internal class VideoPocFixTrackOutput(
     }
 
     override fun format(format: Format) {
-        sampleAccumLen = 0
-        prevPoc = null
-        prevPocTimeUs = null
+        flushPending(useCorrectedTime = mode == Mode.FIX_MISSING_CTTS)
+        discardStaging()
+        headerPeekLen = 0
         lastIncomingTimeUs = null
+        prevNonIdrPoc = null
+        prevNonIdrTimeUs = null
+        prevPocInGop = null
         groupAnchorTimeUs = null
+        groupAnchorSampleTimeUs = null
+        groupAnchorSamplePoc = 0
+        undecidedSamplesSeen = 0
+        pocStep = 2
+        sttsDeltaCount = 0
+        sttsDeltaCursor = 0
+        mode = Mode.UNDECIDED
+        formatFrameDurUs = if (format.frameRate > 1f && format.frameRate <= 240f) {
+            1_000_000.0 / format.frameRate.toDouble()
+        } else {
+            null
+        }
+        groupFrameDurUs = formatFrameDurUs ?: DEFAULT_FRAME_DUR_US
+
         if (format.sampleMimeType == "video/avc") {
-            val spsBytes = format.initializationData.firstOrNull {
-                it.isNotEmpty() && (it[0].toInt() and 0x1F) == 7
-            } ?: format.initializationData.firstOrNull()
+            val spsBytes = findSpsInInitData(format.initializationData)
             val parsed = spsBytes?.let { H264SpsPocParser.parse(it) }
             if (parsed != null && parsed.supported) {
                 sps = parsed
@@ -352,13 +443,23 @@ internal class VideoPocFixTrackOutput(
             } else {
                 sps = null
                 pocState = null
+                releaseBuffers()
             }
         } else {
             sps = null
             pocState = null
+            releaseBuffers()
         }
         delegate.format(format)
     }
+
+    private fun findSpsInInitData(initData: List<ByteArray>): ByteArray? =
+        initData.firstOrNull { H264SpsPocParser.isSpsNal(it) } ?: initData.firstOrNull()
+
+    private fun shouldStageCurrentSample(): Boolean =
+        pocState != null &&
+            mode == Mode.UNDECIDED &&
+            (stagingCurrentSample || pendingSample != null || undecidedSamplesSeen < MAX_UNDECIDED_STAGING_SAMPLES)
 
     override fun sampleData(
         input: DataReader,
@@ -366,47 +467,88 @@ internal class VideoPocFixTrackOutput(
         allowEndOfInput: Boolean,
         sampleDataPart: Int
     ): Int {
-        if (length <= 0 || sampleDataPart != TrackOutput.SAMPLE_DATA_PART_MAIN) {
+        if (pocState == null || mode == Mode.PASSTHROUGH_VALID || length <= 0) {
             return delegate.sampleData(input, length, allowEndOfInput, sampleDataPart)
         }
-        if (chunkBuf.size < length) chunkBuf = ByteArray(maxOf(length * 2, 65536))
+        if (sampleDataPart != TrackOutput.SAMPLE_DATA_PART_MAIN) {
+            fallbackStagedToDirect()
+            return delegate.sampleData(input, length, allowEndOfInput, sampleDataPart)
+        }
+
+        val chunk = ensureChunkBuf(length)
+        if (shouldStageCurrentSample()) {
+            if (stagingLen + length > MAX_STAGING_BYTES) {
+                fallbackStagedToDirect()
+            } else {
+                var read = 0
+                while (read < length) {
+                    val r = input.read(chunk, read, length - read)
+                    if (r <= 0) break
+                    read += r
+                }
+                if (read == 0) {
+                    if (allowEndOfInput) return C.RESULT_END_OF_INPUT
+                    throw EOFException()
+                }
+                stagingCurrentSample = true
+                appendStaging(chunk, 0, read)
+                return read
+            }
+        }
+
+        // 稳态直通读取：仅在前 HEADER_PEEK_LIMIT 字节内拷贝用于解析 POC，超过后零拷贝直通。
+        if (headerPeekLen >= HEADER_PEEK_LIMIT) {
+            return delegate.sampleData(input, length, allowEndOfInput, sampleDataPart)
+        }
 
         var read = 0
         while (read < length) {
-            val r = input.read(chunkBuf, read, length - read)
+            val r = input.read(chunk, read, length - read)
             if (r <= 0) break
             read += r
         }
-        if (read == 0) return C.RESULT_END_OF_INPUT
-
-        chunkParsable.reset(chunkBuf)
+        if (read == 0) {
+            if (allowEndOfInput) return C.RESULT_END_OF_INPUT
+            throw EOFException()
+        }
+        appendHeaderPeek(chunk, 0, read)
+        chunkParsable.reset(chunk)
         chunkParsable.setLimit(read)
         chunkParsable.setPosition(0)
         delegate.sampleData(chunkParsable, read, sampleDataPart)
-
-        appendAccum(chunkBuf, 0, read)
         return read
     }
 
     override fun sampleData(data: ParsableByteArray, length: Int, sampleDataPart: Int) {
-        if (sampleDataPart == TrackOutput.SAMPLE_DATA_PART_MAIN && length > 0) {
-            val start = data.position
-            val avail = maxOf(0, data.limit() - start)
-            appendAccum(data.data, start, minOf(length, avail))
+        if (pocState == null || mode == Mode.PASSTHROUGH_VALID || length <= 0) {
+            delegate.sampleData(data, length, sampleDataPart)
+            return
+        }
+        if (sampleDataPart != TrackOutput.SAMPLE_DATA_PART_MAIN) {
+            fallbackStagedToDirect()
+            delegate.sampleData(data, length, sampleDataPart)
+            return
+        }
+
+        val start = data.position
+        val avail = maxOf(0, data.limit() - start)
+        val toRead = minOf(length, avail)
+
+        if (shouldStageCurrentSample()) {
+            if (stagingLen + toRead > MAX_STAGING_BYTES) {
+                fallbackStagedToDirect()
+            } else {
+                stagingCurrentSample = true
+                appendStaging(data.data, start, toRead)
+                data.skipBytes(length)
+                return
+            }
+        }
+
+        if (headerPeekLen < HEADER_PEEK_LIMIT && toRead > 0) {
+            appendHeaderPeek(data.data, start, toRead)
         }
         delegate.sampleData(data, length, sampleDataPart)
-    }
-
-    private fun appendAccum(src: ByteArray, offset: Int, count: Int) {
-        if (count <= 0 || sampleAccumLen >= MAX_ACCUM_BYTES) return
-        val canCopy = minOf(count, MAX_ACCUM_BYTES - sampleAccumLen)
-        if (sampleAccum.size < sampleAccumLen + canCopy) {
-            sampleAccum = sampleAccum.copyOf(
-                maxOf(sampleAccumLen + canCopy, sampleAccum.size * 2)
-            )
-        }
-        System.arraycopy(src, offset, sampleAccum, sampleAccumLen, canCopy)
-        sampleAccumLen += canCopy
     }
 
     override fun sampleMetadata(
@@ -417,65 +559,297 @@ internal class VideoPocFixTrackOutput(
         cryptoData: TrackOutput.CryptoData?
     ) {
         val state = pocState
-        val slice = if (state != null && sampleAccumLen > 0) {
-            runCatching { state.readPoc(sampleAccum, sampleAccumLen) }.getOrNull()
+        if (state == null || mode == Mode.PASSTHROUGH_VALID) {
+            if (recordForTest) emittedForTest.add(-2 to timeUs)
+            delegate.sampleMetadata(timeUs, flags, size, offset, cryptoData)
+            return
+        }
+
+        val wasStaged = stagingCurrentSample
+        val stagedBytes = stagingBuf
+        val stagedSize = stagingLen
+        val slice = if (wasStaged && stagedBytes != null && stagedSize > 0) {
+            runCatching { state.readPoc(stagedBytes, stagedSize) }.getOrNull()
+        } else if (!wasStaged && headerPeekLen > 0) {
+            val peek = headerPeekBuf
+            if (peek != null) runCatching { state.readPoc(peek, headerPeekLen) }.getOrNull() else null
         } else {
             null
         }
-        sampleAccumLen = 0
+        headerPeekLen = 0
 
-        if (slice != null) {
-            val prevIn = lastIncomingTimeUs
-            if (prevIn != null) {
-                val d = timeUs - prevIn
-                if (d in 1_000L..500_000L) {
-                    val cur = frameDurUs
-                    frameDurUs = if (cur == null) d.toDouble() else cur * 0.8 + d * 0.2
-                }
+        // 加密样本不暂存，直接刷新待发样本并透传当前样本。
+        if (cryptoData != null) {
+            flushPending(useCorrectedTime = mode == Mode.FIX_MISSING_CTTS)
+            if (wasStaged) forwardStagingBytes()
+            discardStaging()
+            emitSample(slice?.poc ?: -2, timeUs, flags, size, offset, cryptoData)
+            return
+        }
+
+        if (slice == null) {
+            flushPending(useCorrectedTime = mode == Mode.FIX_MISSING_CTTS)
+            if (wasStaged) forwardStagingBytes()
+            discardStaging()
+            emitSample(-2, timeUs, flags, size, offset, null)
+            return
+        }
+
+        val prevIn = lastIncomingTimeUs
+        // 一票否决：未 seek 的连续样本中一旦容器 PTS 倒退，说明存在有效 ctts。
+        if (mode == Mode.UNDECIDED && prevIn != null && timeUs < prevIn) {
+            mode = Mode.PASSTHROUGH_VALID
+            flushPending(useCorrectedTime = false)
+            if (wasStaged) forwardStagingBytes()
+            releaseBuffers()
+            emitSample(slice.poc, timeUs, flags, size, offset, null)
+            return
+        }
+
+        // 记录有效 stts 步长到环形窗口（用于中位数帧时长估计）。
+        if (prevIn != null) {
+            val d = timeUs - prevIn
+            if (d in 1_000L..500_000L) {
+                recordSttsDelta(d)
             }
-            lastIncomingTimeUs = timeUs
+        }
+        lastIncomingTimeUs = timeUs
 
-            // 始终维护当前 GOP 组的线性映射锚点（IDR 锚点让首帧修正值与容器 timeUs 完全一致）。
-            if (slice.isIdr || groupAnchorTimeUs == null) {
-                val gfd = frameDurUs ?: 33_366.67
-                groupFrameDurUs = gfd
-                groupAnchorTimeUs = timeUs - ((slice.poc / 2.0) * gfd).roundToLong()
-            }
+        // 动态适配 pocStep（默认 2，遇奇数 POC 自动切换为 1）。
+        if (slice.poc != 0 && (slice.poc and 1) != 0 && pocStep != 1) {
+            pocStep = 1
+            recomputeGroupAnchor()
+        }
 
-            if (!needsFix) {
-                val p = prevPoc
-                val pt = prevPocTimeUs
-                // 规则 A：解码顺序中 timeUs 前进但 POC 倒退（容器误用 DTS 作 PTS，ctts 缺失的典型特征）。
-                val ruleA = p != null && pt != null && slice.poc < p && timeUs > pt
-                // 规则 B：紧跟 IDR 后的非 IDR 帧，其实际容器 timeUs 与 POC 显示顺序线性期望值相差超过 1 帧时长。
-                // 这样第 1 个非 IDR 帧即可检出，避免自检测完成前漏改的首帧在冷启动产生个别乱序。
-                val rank = slice.poc / 2
-                val expected = groupAnchorTimeUs!! + (rank * groupFrameDurUs).roundToLong()
-                val ruleB = !slice.isIdr && rank >= 2 &&
-                    kotlin.math.abs(timeUs - expected) > groupFrameDurUs.toLong()
-                if (ruleA || ruleB) {
-                    needsFix = true
-                    log("MP4 B 帧缺少单调显示 PTS（疑似无 ctts），启用 POC 时间戳修正")
-                }
-            }
-            prevPoc = slice.poc
-            prevPocTimeUs = timeUs
-
-            if (needsFix) {
-                val rank = slice.poc / 2
-                val corrected = groupAnchorTimeUs!! + (rank * groupFrameDurUs).roundToLong()
-                if (recordForTest) emittedForTest.add(slice.poc to corrected)
-                delegate.sampleMetadata(corrected, flags, size, offset, cryptoData)
-                return
+        val isGroupStart = slice.isIdr || (flags and C.BUFFER_FLAG_KEY_FRAME) != 0
+        if (isGroupStart || groupAnchorTimeUs == null) {
+            groupFrameDurUs = currentFrameDurUs()
+            groupAnchorSampleTimeUs = timeUs
+            groupAnchorSamplePoc = slice.poc
+            recomputeGroupAnchor()
+            if (isGroupStart) {
+                prevNonIdrPoc = null
+                prevNonIdrTimeUs = null
+                prevPocInGop = null
             }
         }
 
-        if (recordForTest) emittedForTest.add((slice?.poc ?: -2) to timeUs)
+        if (mode == Mode.UNDECIDED) {
+            val p = prevNonIdrPoc
+            val pt = prevNonIdrTimeUs
+            val inversion = !isGroupStart && p != null && pt != null &&
+                slice.poc < p && timeUs > pt
+            if (inversion) {
+                mode = Mode.FIX_MISSING_CTTS
+                // 触发瞬间用已收集的 stts 中位数立即回溯重算首组帧时长与锚点。
+                groupFrameDurUs = currentFrameDurUs()
+                recomputeGroupAnchor()
+                log(
+                    "MP4 B 帧缺少单调显示 PTS（疑似无 ctts），启用 POC 时间戳修正 " +
+                        "(frameDurUs=${groupFrameDurUs.roundToLong()}, pocStep=$pocStep)"
+                )
+                flushPending(useCorrectedTime = true)
+                if (wasStaged) forwardStagingBytes()
+                discardStaging()
+                updateGopTracking(isGroupStart, slice.poc, timeUs)
+                emitSample(slice.poc, correctedTimeUs(slice.poc), flags, size, offset, null)
+                return
+            }
+
+            undecidedSamplesSeen++
+            val pocJump = !isGroupStart && prevPocInGop != null && (slice.poc - prevPocInGop!!) > pocStep
+            updateGopTracking(isGroupStart, slice.poc, timeUs)
+
+            // 最多暂存 1 个发生 POC 跳跃的样本，确保坏文件冷启动零漏改，同时纯 IPPP 全程零延迟。
+            flushPending(useCorrectedTime = false)
+            if (wasStaged && stagedBytes != null && pocJump) {
+                pendingSample = PendingSample(
+                    bytes = stagedBytes.copyOf(stagedSize),
+                    byteLen = stagedSize,
+                    poc = slice.poc,
+                    timeUs = timeUs,
+                    flags = flags,
+                    size = size,
+                    offset = offset,
+                    cryptoData = null
+                )
+                discardStaging()
+                return
+            }
+
+            if (wasStaged) forwardStagingBytes()
+            discardStaging()
+            if (undecidedSamplesSeen >= MAX_UNDECIDED_STAGING_SAMPLES && pendingSample == null) {
+                stagingBuf = null
+            }
+            emitSample(slice.poc, timeUs, flags, size, offset, null)
+            return
+        }
+
+        // FIX_MISSING_CTTS 稳态路径
+        updateGopTracking(isGroupStart, slice.poc, timeUs)
+        if (wasStaged) forwardStagingBytes()
+        discardStaging()
+        emitSample(slice.poc, correctedTimeUs(slice.poc), flags, size, offset, null)
+    }
+
+    private fun updateGopTracking(isGroupStart: Boolean, poc: Int, timeUs: Long) {
+        if (!isGroupStart) {
+            prevNonIdrPoc = poc
+            prevNonIdrTimeUs = timeUs
+        }
+        prevPocInGop = poc
+    }
+
+    private fun recordSttsDelta(deltaUs: Long) {
+        sttsDeltas[sttsDeltaCursor] = deltaUs
+        sttsDeltaCursor = (sttsDeltaCursor + 1) % DELTA_WINDOW_SIZE
+        if (sttsDeltaCount < DELTA_WINDOW_SIZE) sttsDeltaCount++
+    }
+
+    private fun currentFrameDurUs(): Double {
+        if (sttsDeltaCount <= 0) return formatFrameDurUs ?: DEFAULT_FRAME_DUR_US
+        val copy = sttsDeltas.copyOf(sttsDeltaCount)
+        copy.sort()
+        val mid = sttsDeltaCount / 2
+        return if (sttsDeltaCount % 2 == 1) {
+            copy[mid].toDouble()
+        } else {
+            (copy[mid - 1] + copy[mid]) / 2.0
+        }
+    }
+
+    private fun rankOf(poc: Int): Double = poc.toDouble() / pocStep
+
+    private fun recomputeGroupAnchor() {
+        val anchorSampleTime = groupAnchorSampleTimeUs ?: return
+        groupAnchorTimeUs = anchorSampleTime - (rankOf(groupAnchorSamplePoc) * groupFrameDurUs).roundToLong()
+    }
+
+    private fun correctedTimeUs(poc: Int): Long {
+        val anchor = groupAnchorTimeUs ?: return lastIncomingTimeUs ?: 0L
+        return anchor + (rankOf(poc) * groupFrameDurUs).roundToLong()
+    }
+
+    private fun emitSample(
+        poc: Int,
+        timeUs: Long,
+        flags: Int,
+        size: Int,
+        offset: Int,
+        cryptoData: TrackOutput.CryptoData?
+    ) {
+        if (recordForTest) emittedForTest.add(poc to timeUs)
         delegate.sampleMetadata(timeUs, flags, size, offset, cryptoData)
     }
 
+    private fun flushPending(useCorrectedTime: Boolean) {
+        val p = pendingSample ?: return
+        pendingSample = null
+        if (p.byteLen > 0) {
+            chunkParsable.reset(p.bytes)
+            chunkParsable.setLimit(p.byteLen)
+            chunkParsable.setPosition(0)
+            delegate.sampleData(chunkParsable, p.byteLen, TrackOutput.SAMPLE_DATA_PART_MAIN)
+        }
+        val outTime = if (useCorrectedTime && groupAnchorTimeUs != null) {
+            correctedTimeUs(p.poc)
+        } else {
+            p.timeUs
+        }
+        emitSample(p.poc, outTime, p.flags, p.size, p.offset, p.cryptoData)
+    }
+
+    private fun fallbackStagedToDirect() {
+        flushPending(useCorrectedTime = mode == Mode.FIX_MISSING_CTTS)
+        if (stagingCurrentSample) {
+            val buf = stagingBuf
+            val len = stagingLen
+            if (buf != null && len > 0) {
+                appendHeaderPeek(buf, 0, len)
+                chunkParsable.reset(buf)
+                chunkParsable.setLimit(len)
+                chunkParsable.setPosition(0)
+                delegate.sampleData(chunkParsable, len, TrackOutput.SAMPLE_DATA_PART_MAIN)
+            }
+            discardStaging()
+        }
+    }
+
+    private fun forwardStagingBytes() {
+        val buf = stagingBuf ?: return
+        val len = stagingLen
+        if (len <= 0) return
+        chunkParsable.reset(buf)
+        chunkParsable.setLimit(len)
+        chunkParsable.setPosition(0)
+        delegate.sampleData(chunkParsable, len, TrackOutput.SAMPLE_DATA_PART_MAIN)
+    }
+
+    private fun ensureChunkBuf(minSize: Int): ByteArray {
+        val cur = chunkBuf
+        if (cur != null && cur.size >= minSize) return cur
+        val next = ByteArray(maxOf(minSize * 2, 65536))
+        chunkBuf = next
+        return next
+    }
+
+    private fun appendStaging(src: ByteArray, offset: Int, count: Int) {
+        if (count <= 0) return
+        var buf = stagingBuf
+        val needed = stagingLen + count
+        if (buf == null || buf.size < needed) {
+            val newSize = maxOf(needed, (buf?.size ?: 131072) * 2).coerceAtMost(MAX_STAGING_BYTES)
+            buf = if (buf == null) ByteArray(newSize) else buf.copyOf(newSize)
+            stagingBuf = buf
+        }
+        System.arraycopy(src, offset, buf, stagingLen, count)
+        stagingLen += count
+    }
+
+    private fun appendHeaderPeek(src: ByteArray, offset: Int, count: Int) {
+        if (count <= 0 || headerPeekLen >= HEADER_PEEK_LIMIT) return
+        val canCopy = minOf(count, HEADER_PEEK_LIMIT - headerPeekLen)
+        var buf = headerPeekBuf
+        if (buf == null || buf.size < headerPeekLen + canCopy) {
+            val newSize = maxOf(headerPeekLen + canCopy, (buf?.size ?: 16384) * 2).coerceAtMost(HEADER_PEEK_LIMIT)
+            buf = if (buf == null) ByteArray(newSize) else buf.copyOf(newSize)
+            headerPeekBuf = buf
+        }
+        System.arraycopy(src, offset, buf, headerPeekLen, canCopy)
+        headerPeekLen += canCopy
+    }
+
+    private fun discardStaging() {
+        stagingCurrentSample = false
+        stagingLen = 0
+        if (mode != Mode.UNDECIDED || (undecidedSamplesSeen >= MAX_UNDECIDED_STAGING_SAMPLES && pendingSample == null)) {
+            stagingBuf = null
+        }
+    }
+
+    private fun discardPendingAndStaging() {
+        pendingSample = null
+        stagingCurrentSample = false
+        stagingLen = 0
+    }
+
+    private fun releaseBuffers() {
+        pendingSample = null
+        stagingCurrentSample = false
+        stagingLen = 0
+        stagingBuf = null
+        headerPeekLen = 0
+        headerPeekBuf = null
+        chunkBuf = null
+    }
+
     companion object {
-        private const val MAX_ACCUM_BYTES = 4 * 1024 * 1024
+        private const val HEADER_PEEK_LIMIT = 64 * 1024
+        private const val MAX_STAGING_BYTES = 8 * 1024 * 1024
+        private const val MAX_UNDECIDED_STAGING_SAMPLES = 16
+        private const val DELTA_WINDOW_SIZE = 15
+        private const val DEFAULT_FRAME_DUR_US = 33_366.67
     }
 }
 
@@ -506,15 +880,23 @@ internal class Mp4PocFixExtractor(private val delegate: Extractor) : Extractor {
         })
     }
 
-    override fun read(input: ExtractorInput, positionHolder: PositionHolder): Int =
-        delegate.read(input, positionHolder)
+    override fun read(input: ExtractorInput, positionHolder: PositionHolder): Int {
+        val result = delegate.read(input, positionHolder)
+        if (result == Extractor.RESULT_END_OF_INPUT) {
+            fixers.forEach { it.onEndOfInput() }
+        }
+        return result
+    }
 
     override fun seek(position: Long, timeUs: Long) {
         fixers.forEach { it.onSeek() }
         delegate.seek(position, timeUs)
     }
 
-    override fun release() = delegate.release()
+    override fun release() {
+        fixers.forEach { it.onSeek() }
+        delegate.release()
+    }
 }
 
 @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
