@@ -132,9 +132,251 @@ class Mp4PocTimestampFixTest {
         }
         val (rec, wrapper) = feedThroughWrapper(fx, containerTimes)
         assertFalse(wrapper.isFixEnabledForTest)
+        assertTrue("正常 B 帧 ctts 文件应在 PTS 倒退后锁存直通", wrapper.isValidCttsLatchedForTest)
         assertEquals(containerTimes.toList(), rec.times)
         assertEquals(sha256(fx.samples).toList(), rec.digestBytes().toList())
         assertEquals(0, rec.mismatchedSizeCount)
+    }
+
+    @Test
+    fun normalCttsMultiGopPassesThroughUnchangedAcrossFramerates() {
+        val fx = loadFixture()
+        // 使用真实 fixture 前 13 帧构成的完整闭合 GOP（POC/2 恰好为 0..12 排列）
+        val gopSamples = fx.samples.take(13)
+        val gopPocs = expectedFirst16Pocs.take(13)
+        val gopCount = 3
+        val samples = (0 until gopCount).flatMap { gopSamples }
+        val framerates = listOf(
+            "30fps" to 33_366.67,
+            "60fps" to 16_666.67,
+            "25fps" to 40_000.0,
+            "24fps" to 41_666.67
+        )
+        for ((label, frameDurUs) in framerates) {
+            val containerTimes = LongArray(samples.size) { idx ->
+                val g = idx / gopSamples.size
+                val i = idx % gopSamples.size
+                val frameIdx = g * gopSamples.size + (gopPocs[i] / 2)
+                round(1_000_000.0 + frameIdx * frameDurUs).toLong()
+            }
+            val flags = IntArray(samples.size) { idx ->
+                if (idx % gopSamples.size == 0) C.BUFFER_FLAG_KEY_FRAME else 0
+            }
+            val (rec, wrapper) = feedThroughWrapperCustom(
+                initData = listOf(fx.sps, fx.pps),
+                samples = samples,
+                containerTimes = containerTimes,
+                flags = flags
+            )
+            assertFalse("$label 正常 ctts 多 GOP 绝不能误触发修正", wrapper.isFixEnabledForTest)
+            assertTrue("$label 正常 B 帧 ctts 多 GOP 应锁存直通", wrapper.isValidCttsLatchedForTest)
+            assertEquals("$label 输出时间戳必须与输入完全一致", containerTimes.toList(), rec.times)
+            assertEquals("$label 字节流 SHA-256 必须一致", sha256(samples).toList(), rec.digestBytes().toList())
+            assertEquals("$label size 必须完全匹配", 0, rec.mismatchedSizeCount)
+        }
+    }
+
+    @Test
+    fun normalPureIpppMultiGopCfrAndVfrNeverTriggersFix() {
+        val fx = loadFixture()
+        val info = H264SpsPocParser.parse(fx.sps)!!
+        val gopLen = 16
+        val gopCount = 3
+        val samples = mutableListOf<ByteArray>()
+        val flags = IntArray(gopLen * gopCount)
+        for (g in 0 until gopCount) {
+            for (i in 0 until gopLen) {
+                val isIdr = i == 0
+                samples.add(
+                    makeAnnexBSlice(
+                        spsInfo = info,
+                        isIdr = isIdr,
+                        isRef = true,
+                        frameNum = i % (1 shl info.frameNumBits),
+                        pocLsb = (i * 2) % info.maxPicOrderCntLsb
+                    )
+                )
+                if (isIdr) flags[g * gopLen + i] = C.BUFFER_FLAG_KEY_FRAME
+            }
+        }
+
+        // 1) 60fps CFR 纯 IPPP 多 GOP
+        val cfrTimes = LongArray(samples.size) { idx -> round(500_000.0 + idx * 16_666.67).toLong() }
+        val (cfrRec, cfrWrapper) = feedThroughWrapperCustom(
+            initData = listOf(fx.sps, fx.pps),
+            samples = samples,
+            containerTimes = cfrTimes,
+            flags = flags
+        )
+        assertFalse("60fps 纯 IPPP 多 GOP 绝不能误触发修正", cfrWrapper.isFixEnabledForTest)
+        assertEquals(cfrTimes.toList(), cfrRec.times)
+        assertEquals(sha256(samples).toList(), cfrRec.digestBytes().toList())
+        assertEquals(0, cfrRec.mismatchedSizeCount)
+
+        // 2) VFR（20ms~60ms 抖动步长）纯 IPPP 多 GOP
+        val vfrDeltas = longArrayOf(20_000L, 45_000L, 33_000L, 60_000L, 25_000L, 50_000L)
+        val vfrTimes = LongArray(samples.size)
+        var t = 1_000_000L
+        for (idx in samples.indices) {
+            vfrTimes[idx] = t
+            t += vfrDeltas[idx % vfrDeltas.size]
+        }
+        val (vfrRec, vfrWrapper) = feedThroughWrapperCustom(
+            initData = listOf(fx.sps, fx.pps),
+            samples = samples,
+            containerTimes = vfrTimes,
+            flags = flags
+        )
+        assertFalse("VFR 纯 IPPP 多 GOP 绝不能误触发修正", vfrWrapper.isFixEnabledForTest)
+        assertEquals(vfrTimes.toList(), vfrRec.times)
+        assertEquals(sha256(samples).toList(), vfrRec.digestBytes().toList())
+        assertEquals(0, vfrRec.mismatchedSizeCount)
+    }
+
+    @Test
+    fun brokenMissingCttsMultiGopFixesAllFrameratesWithoutCrossGopOverlap() {
+        val fx = loadFixture()
+        val gopSamples = fx.samples.take(13)
+        val gopPocs = expectedFirst16Pocs.take(13)
+        val gopCount = 3
+        val samples = (0 until gopCount).flatMap { gopSamples }
+        val flags = IntArray(samples.size) { idx ->
+            if (idx % gopSamples.size == 0) C.BUFFER_FLAG_KEY_FRAME else 0
+        }
+        val framerates = listOf(
+            "60fps" to 16_666.67,
+            "24fps" to 41_666.67,
+            "25fps" to 40_000.0,
+            "29.97fps" to 33_366.67
+        )
+        for ((label, frameDurUs) in framerates) {
+            val containerTimes = LongArray(samples.size) { idx ->
+                round(idx * frameDurUs).toLong()
+            }
+            val (rec, wrapper) = feedThroughWrapperCustom(
+                initData = listOf(fx.sps, fx.pps),
+                samples = samples,
+                containerTimes = containerTimes,
+                flags = flags
+            )
+            assertTrue("$label 缺 ctts 坏文件必须开启修正", wrapper.isFixEnabledForTest)
+            assertEquals("$label 字节流 SHA-256 必须一致", sha256(samples).toList(), rec.digestBytes().toList())
+            assertEquals("$label size 必须完全匹配", 0, rec.mismatchedSizeCount)
+
+            val gopVisualTimes = (0 until gopCount).map { g ->
+                val base = g * gopSamples.size
+                val gOut = rec.times.subList(base, base + gopSamples.size)
+                val order = gopPocs.indices.sortedBy { gopPocs[it] }
+                val visual = order.map { gOut[it] }
+                for (k in 0 until visual.size - 1) {
+                    assertTrue("$label GOP $g 视觉顺序必须严格递增（含冷启动首组）：$visual", visual[k + 1] > visual[k])
+                }
+                visual
+            }
+            for (g in 0 until gopVisualTimes.size - 1) {
+                assertTrue(
+                    "$label GOP $g 末帧 (${gopVisualTimes[g].last()}) 必须严格早于 GOP ${g + 1} 首帧 (${gopVisualTimes[g + 1].first()})",
+                    gopVisualTimes[g].last() < gopVisualTimes[g + 1].first()
+                )
+            }
+        }
+    }
+
+    @Test
+    fun brokenMissingCttsOddPocStepFixesWithoutDuplicateTimestamps() {
+        val fx = loadFixture()
+        val info = H264SpsPocParser.parse(fx.sps)!!
+        val gopPocs = intArrayOf(0, 3, 1, 2, 7, 5, 4, 6)
+        val gopRef = booleanArrayOf(true, true, false, false, true, true, false, false)
+        val gopCount = 2
+        val samples = mutableListOf<ByteArray>()
+        val flags = IntArray(gopPocs.size * gopCount)
+        for (g in 0 until gopCount) {
+            var frameNum = 0
+            for (i in gopPocs.indices) {
+                val isIdr = i == 0
+                samples.add(
+                    makeAnnexBSlice(
+                        spsInfo = info,
+                        isIdr = isIdr,
+                        isRef = gopRef[i],
+                        frameNum = frameNum % (1 shl info.frameNumBits),
+                        pocLsb = gopPocs[i]
+                    )
+                )
+                if (gopRef[i]) frameNum++
+                if (isIdr) flags[g * gopPocs.size + i] = C.BUFFER_FLAG_KEY_FRAME
+            }
+        }
+        val frameDurUs = 16_666.67
+        val containerTimes = LongArray(samples.size) { idx -> round(idx * frameDurUs).toLong() }
+        val (rec, wrapper) = feedThroughWrapperCustom(
+            initData = listOf(fx.sps, fx.pps),
+            samples = samples,
+            containerTimes = containerTimes,
+            flags = flags
+        )
+        assertTrue("pocStep=1 坏文件必须开启修正", wrapper.isFixEnabledForTest)
+        assertEquals(sha256(samples).toList(), rec.digestBytes().toList())
+        assertEquals(0, rec.mismatchedSizeCount)
+
+        val gopVisualTimes = (0 until gopCount).map { g ->
+            val base = g * gopPocs.size
+            val gOut = rec.times.subList(base, base + gopPocs.size)
+            val visual = gopPocs.indices.sortedBy { gopPocs[it] }.map { gOut[it] }
+            for (k in 0 until visual.size - 1) {
+                assertTrue("pocStep=1 GOP $g 视觉顺序必须严格递增且无重复：$visual", visual[k + 1] > visual[k])
+            }
+            visual
+        }
+        assertTrue(
+            "pocStep=1 跨 GOP 必须无重叠：${gopVisualTimes[0].last()} vs ${gopVisualTimes[1].first()}",
+            gopVisualTimes[0].last() < gopVisualTimes[1].first()
+        )
+    }
+
+    @Test
+    fun undecidedPendingSampleFlushesOnEndOfInput() {
+        val fx = loadFixture()
+        val twoSamples = fx.samples.take(2) // [IDR(poc=0), P(poc=8)]
+        val twoTimes = longArrayOf(100_000L, 133_333L)
+        val rec = RecordingTrackOutput()
+        val wrapper = VideoPocFixTrackOutput(rec)
+        wrapper.format(
+            Format.Builder()
+                .setSampleMimeType("video/avc")
+                .setInitializationData(listOf(fx.sps, fx.pps))
+                .build()
+        )
+        feedInto(wrapper, twoSamples, twoTimes)
+        assertEquals("第 2 个发生 POC 跳跃的样本应处于暂存状态", 1, rec.times.size)
+        wrapper.onEndOfInput()
+        assertEquals("EOF 后必须完整刷出暂存样本", 2, rec.times.size)
+        assertEquals(twoTimes.toList(), rec.times)
+        assertEquals(sha256(twoSamples).toList(), rec.digestBytes().toList())
+        assertEquals(0, rec.mismatchedSizeCount)
+    }
+
+    @Test
+    fun annexBInitDataWithPpsBeforeSpsStillParsesSps() {
+        val fx = loadFixture()
+        val startCode = byteArrayOf(0, 0, 0, 1)
+        val annexBPps = startCode + fx.pps
+        val annexBSps = startCode + fx.sps
+        val containerTimes = LongArray(fx.samples.size) { i ->
+            round(i * 33_366.67).toLong()
+        }
+        val (rec, wrapper) = feedThroughWrapperCustom(
+            initData = listOf(annexBPps, annexBSps),
+            samples = fx.samples,
+            containerTimes = containerTimes,
+            flags = IntArray(fx.samples.size) { if (it == 0) C.BUFFER_FLAG_KEY_FRAME else 0 }
+        )
+        assertTrue("PPS 在前且带 Annex-B 起始码时仍必须正确找到 SPS 并开启修正", wrapper.isFixEnabledForTest)
+        val visual = fx.samples.indices.sortedBy { expectedFirst16Pocs[it] }.map { rec.times[it] }
+        for (i in 0 until visual.size - 1) {
+            assertTrue("视觉顺序时间戳必须严格递增：$visual", visual[i + 1] > visual[i])
+        }
     }
 
     @Test
@@ -227,6 +469,7 @@ class Mp4PocTimestampFixTest {
                 groups.last().add(idx)
             }
             var completeGroups = 0
+            var prevGroupMaxTime: Long? = null
             for (gIdx in groups.indices) {
                 val g = groups[gIdx]
                 if (g.size < 10) continue
@@ -239,6 +482,15 @@ class Mp4PocTimestampFixTest {
                     val b = times[byPoc[k + 1]]
                     assertTrue("$label 组 $gIdx 视觉顺序时间戳非递增：a=$a b=$b firstEmitted=${emitted.take(20)}", b > a)
                 }
+                val curMin = times[byPoc.first()]
+                val curMax = times[byPoc.last()]
+                if (prevGroupMaxTime != null) {
+                    assertTrue(
+                        "$label 组 $gIdx 与前一组时间戳重叠：prevMax=$prevGroupMaxTime curMin=$curMin",
+                        prevGroupMaxTime < curMin
+                    )
+                }
+                prevGroupMaxTime = curMax
                 completeGroups++
             }
             assertTrue("$label 完整 GOP 组数不足（$completeGroups）", completeGroups >= 3)
@@ -272,10 +524,66 @@ class Mp4PocTimestampFixTest {
         }
     }
 
+    private fun makeAnnexBSlice(
+        spsInfo: H264PocSpsInfo,
+        isIdr: Boolean,
+        isRef: Boolean,
+        frameNum: Int,
+        pocLsb: Int
+    ): ByteArray {
+        val bits = StringBuilder()
+        fun writeU(v: Int, n: Int) {
+            for (b in n - 1 downTo 0) bits.append(if (((v ushr b) and 1) != 0) '1' else '0')
+        }
+        fun writeUe(v: Int) {
+            val codeNum = v + 1
+            val len = 32 - Integer.numberOfLeadingZeros(codeNum)
+            repeat(len - 1) { bits.append('0') }
+            writeU(codeNum, len)
+        }
+        writeUe(0) // first_mb_in_slice
+        writeUe(if (isIdr) 2 else if (isRef) 0 else 1) // slice_type: I=2, P=0, B=1
+        writeUe(0) // pic_parameter_set_id
+        writeU(frameNum, spsInfo.frameNumBits)
+        if (isIdr) writeUe(0) // idr_pic_id
+        writeU(pocLsb, spsInfo.pocLsbBits)
+        bits.append('1') // rbsp_trailing_bits stop bit
+        while (bits.length % 8 != 0) bits.append('0')
+
+        val rbsp = ByteArray(bits.length / 8 + 4)
+        for (i in 0 until bits.length / 8) {
+            rbsp[i] = bits.substring(i * 8, i * 8 + 8).toInt(2).toByte()
+        }
+        for (i in bits.length / 8 until rbsp.size) {
+            rbsp[i] = 0x55.toByte()
+        }
+
+        val out = java.io.ByteArrayOutputStream()
+        out.write(byteArrayOf(0, 0, 0, 1))
+        val nalHeader = when {
+            isIdr -> 0x65
+            isRef -> 0x41
+            else -> 0x01
+        }
+        out.write(nalHeader)
+        var zeros = 0
+        for (b in rbsp) {
+            val v = b.toInt() and 0xFF
+            if (zeros >= 2 && v <= 3) {
+                out.write(3)
+                zeros = 0
+            }
+            out.write(v)
+            zeros = if (v == 0) zeros + 1 else 0
+        }
+        return out.toByteArray()
+    }
+
     private fun feedInto(
         wrapper: TrackOutput,
         samples: List<ByteArray>,
-        times: LongArray
+        times: LongArray,
+        flags: IntArray? = null
     ) {
         samples.forEachIndexed { i, sample ->
             var pos = 0
@@ -291,22 +599,36 @@ class Mp4PocTimestampFixTest {
                     fed += r
                 }
             }
-            wrapper.sampleMetadata(times[i], if (i == 0) C.BUFFER_FLAG_KEY_FRAME else 0, sample.size, 0, null)
+            val sampleFlag = flags?.get(i) ?: if (i == 0) C.BUFFER_FLAG_KEY_FRAME else 0
+            wrapper.sampleMetadata(times[i], sampleFlag, sample.size, 0, null)
         }
     }
 
     private fun feedThroughWrapper(
         fx: Fixture,
         containerTimes: LongArray
+    ): Pair<RecordingTrackOutput, VideoPocFixTrackOutput> =
+        feedThroughWrapperCustom(
+            initData = listOf(fx.sps, fx.pps),
+            samples = fx.samples,
+            containerTimes = containerTimes,
+            flags = IntArray(fx.samples.size) { if (it == 0) C.BUFFER_FLAG_KEY_FRAME else 0 }
+        )
+
+    private fun feedThroughWrapperCustom(
+        initData: List<ByteArray>,
+        samples: List<ByteArray>,
+        containerTimes: LongArray,
+        flags: IntArray
     ): Pair<RecordingTrackOutput, VideoPocFixTrackOutput> {
         val rec = RecordingTrackOutput()
         val wrapper = VideoPocFixTrackOutput(rec)
         val format = Format.Builder()
             .setSampleMimeType("video/avc")
-            .setInitializationData(listOf(fx.sps, fx.pps))
+            .setInitializationData(initData)
             .build()
         wrapper.format(format)
-        feedInto(wrapper, fx.samples, containerTimes)
+        feedInto(wrapper, samples, containerTimes, flags)
         return Pair(rec, wrapper)
     }
 
@@ -329,9 +651,7 @@ class Mp4PocTimestampFixTest {
         fun digestBytes(): ByteArray = md.digest()
 
         override fun format(format: Format) {
-            val sps = format.initializationData.firstOrNull {
-                it.isNotEmpty() && (it[0].toInt() and 0x1F) == 7
-            }
+            val sps = format.initializationData.firstOrNull { H264SpsPocParser.isSpsNal(it) }
             val parsed = sps?.let { H264SpsPocParser.parse(it) }
             pocState = parsed?.let { H264PocState(it) }
         }
