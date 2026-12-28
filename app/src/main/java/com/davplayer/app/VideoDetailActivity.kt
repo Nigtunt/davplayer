@@ -163,6 +163,7 @@ class VideoDetailActivity : ComponentActivity() {
     private var pendingPlayWhenReady = false
     private var switchTimeoutRunnable: Runnable? = null
     private var switchSyncTimeoutRunnable: Runnable? = null
+    private var switchRendezvousPollRunnable: Runnable? = null
     private var switchFinishFallbackRunnable: Runnable? = null
     private var oldReleaseRunnable: Runnable? = null
     private var dummySurface: Surface? = null
@@ -386,12 +387,17 @@ class VideoDetailActivity : ComponentActivity() {
                     }
                 }
             }
+            val loadControl = if (muted) {
+                DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(15_000, 45_000, 1_000, 1_500)
+                    .build()
+            } else {
+                DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(15_000, 45_000, 2_500, 3_000)
+                    .build()
+            }
             ExoPlayer.Builder(this, renderersFactory)
-                .setLoadControl(
-                    DefaultLoadControl.Builder()
-                        .setBufferDurationsMs(15_000, 45_000, 2_500, 3_000)
-                        .build()
-                )
+                .setLoadControl(loadControl)
                 .setMediaSourceFactory(DefaultMediaSourceFactory(dataSource, Mp4PocFixExtractorsFactory()))
                 .build()
                 .apply {
@@ -570,6 +576,8 @@ class VideoDetailActivity : ComponentActivity() {
         switchTimeoutRunnable = null
         switchSyncTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         switchSyncTimeoutRunnable = null
+        switchRendezvousPollRunnable?.let { mainHandler.removeCallbacks(it) }
+        switchRendezvousPollRunnable = null
         switchFinishFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
         switchFinishFallbackRunnable = null
         oldReleaseRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -596,17 +604,28 @@ class VideoDetailActivity : ComponentActivity() {
         }
 
         val position = old.currentPosition.coerceAtLeast(0)
+        val duration = old.duration
+        val playing = old.isPlaying || old.playWhenReady
         val speed = old.playbackParameters.speed
+        val leadMs = (2_500L * speed).toLong().coerceIn(1_500L, 6_000L)
+        val initialTarget = if (playing && (duration <= 0L || position + leadMs + 2_000L < duration)) {
+            position + leadMs
+        } else {
+            position
+        }
         switchingPlayer = true
         switching.value = true
         playbackError.value = null
         saveHistory()
-        AppLog.log("PLAYER", "prepare switch ${oldMode.label} -> ${mode.label} at ${position}ms")
+        AppLog.log(
+            "PLAYER",
+            "prepare switch ${oldMode.label} -> ${mode.label} at ${position}ms target=${initialTarget}ms"
+        )
 
-        // 先创建并准备目标模式播放器，旧播放器继续播放，准备失败也不会先黑屏。
+        // 未来时间点会合：先让 shadow 在目标未来位置静音待命，旧播放器继续流畅播放。
         val shadow = createPlayer(
             mode = mode,
-            startPosition = position,
+            startPosition = initialTarget,
             playWhenReady = false,
             speed = speed,
             muted = true
@@ -619,14 +638,22 @@ class VideoDetailActivity : ComponentActivity() {
         }
         activeShadowPlayer = shadow
 
-        var warmupDone = false
+        var syncSeekCount = 0
+        var waitingForRendezvous = false
         var finished = false
         lateinit var shadowListener: Player.Listener
+
+        fun stopRendezvousPoll() {
+            switchRendezvousPollRunnable?.let { mainHandler.removeCallbacks(it) }
+            switchRendezvousPollRunnable = null
+            waitingForRendezvous = false
+        }
 
         fun failSwitch(reason: String) {
             if (finished) return
             finished = true
             shadow.removeListener(shadowListener)
+            stopRendezvousPoll()
             switchTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
             switchTimeoutRunnable = null
             switchSyncTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -650,6 +677,7 @@ class VideoDetailActivity : ComponentActivity() {
             }
             finished = true
             shadow.removeListener(shadowListener)
+            stopRendezvousPoll()
             switchTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
             switchTimeoutRunnable = null
             switchSyncTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -657,13 +685,9 @@ class VideoDetailActivity : ComponentActivity() {
 
             val livePlaying = old.isPlaying || old.playWhenReady
             val liveSpeed = old.playbackParameters.speed
-            shadow.playbackParameters = PlaybackParameters(liveSpeed)
-            // 仅在极端漂移时才重新 seek，避免把已预热的 shadow 再次打回 BUFFERING。
             val driftMs = kotlin.math.abs(old.currentPosition - shadow.currentPosition)
-            if (driftMs > 400L) {
-                val livePos = old.currentPosition.coerceAtLeast(0)
-                shadow.seekTo(livePos)
-            }
+            shadow.playbackParameters = PlaybackParameters(liveSpeed)
+            // 会合切换：交接瞬间绝不调用 shadow.seekTo()，避免触发 HTTP 取消重连与重新缓冲。
             old.volume = 0f
             old.pause()
             shadow.volume = 1f
@@ -689,47 +713,94 @@ class VideoDetailActivity : ComponentActivity() {
             Toast.makeText(this, "解码：${mode.label}", Toast.LENGTH_SHORT).show()
         }
 
-        fun beginLockstepSync() {
-            if (warmupDone || finished) return
+        fun onShadowReady() {
+            if (finished || waitingForRendezvous) return
             if (isFinishing || isDestroyed) {
                 failSwitch("activity finishing")
                 return
             }
-            warmupDone = true
+            switchSyncTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+            switchSyncTimeoutRunnable = null
+
             val livePos = old.currentPosition.coerceAtLeast(0)
             val livePlaying = old.isPlaying || old.playWhenReady
-            shadow.playbackParameters = old.playbackParameters
-            val needsSeek = kotlin.math.abs(livePos - shadow.currentPosition) > 100L
-            if (needsSeek) {
-                shadow.seekTo(livePos)
-            }
-            if (livePlaying) {
-                // 保持静音在 dummySurface 上与旧播放器同速预热解码器与 AudioTrack。
-                shadow.playWhenReady = true
-            }
-            if (!needsSeek && !livePlaying) {
-                commitSwap()
+            val liveSpeed = old.playbackParameters.speed
+            shadow.playbackParameters = PlaybackParameters(liveSpeed)
+
+            if (!livePlaying) {
+                if (kotlin.math.abs(livePos - shadow.currentPosition) > 300L && syncSeekCount < 1) {
+                    syncSeekCount++
+                    shadow.seekTo(livePos)
+                    val syncTimeout = Runnable { commitSwap() }
+                    switchSyncTimeoutRunnable = syncTimeout
+                    mainHandler.postDelayed(syncTimeout, 1_500L)
+                } else {
+                    commitSwap()
+                }
                 return
             }
-            val syncTimeout = Runnable { commitSwap() }
-            switchSyncTimeoutRunnable = syncTimeout
-            mainHandler.postDelayed(syncTimeout, 450L)
+
+            val aheadMs = shadow.currentPosition - livePos
+            when {
+                aheadMs in 40L..6_000L -> {
+                    waitingForRendezvous = true
+                    var lastPolledOldPos = livePos
+                    val waitDeadline = android.os.SystemClock.elapsedRealtime() + aheadMs + 1_500L
+                    lateinit var poll: Runnable
+                    poll = Runnable {
+                        if (finished || isFinishing || isDestroyed) return@Runnable
+                        val curOldPos = old.currentPosition.coerceAtLeast(0)
+                        val curOldPlaying = old.isPlaying || old.playWhenReady
+                        if (!curOldPlaying) {
+                            stopRendezvousPoll()
+                            onShadowReady()
+                            return@Runnable
+                        }
+                        if (kotlin.math.abs(curOldPos - lastPolledOldPos) > 1_200L) {
+                            stopRendezvousPoll()
+                            onShadowReady()
+                            return@Runnable
+                        }
+                        lastPolledOldPos = curOldPos
+                        if (curOldPos >= shadow.currentPosition - 25L ||
+                            android.os.SystemClock.elapsedRealtime() >= waitDeadline
+                        ) {
+                            stopRendezvousPoll()
+                            commitSwap()
+                            return@Runnable
+                        }
+                        mainHandler.postDelayed(poll, 20L)
+                    }
+                    switchRendezvousPollRunnable = poll
+                    mainHandler.postDelayed(poll, 20L)
+                }
+                aheadMs in -350L..39L -> {
+                    commitSwap()
+                }
+                syncSeekCount < 1 -> {
+                    syncSeekCount++
+                    val retryLeadMs = (1_200L * liveSpeed).toLong().coerceIn(800L, 3_000L)
+                    val dur = old.duration
+                    val nextTarget = if (dur > 0L) {
+                        (livePos + retryLeadMs).coerceAtMost((dur - 1_000L).coerceAtLeast(livePos))
+                    } else {
+                        livePos + retryLeadMs
+                    }
+                    shadow.seekTo(nextTarget)
+                    val syncTimeout = Runnable { commitSwap() }
+                    switchSyncTimeoutRunnable = syncTimeout
+                    mainHandler.postDelayed(syncTimeout, 2_000L)
+                }
+                else -> {
+                    commitSwap()
+                }
+            }
         }
 
         shadowListener = object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_READY) {
-                    if (!warmupDone) {
-                        beginLockstepSync()
-                    } else if (!old.isPlaying && !old.playWhenReady) {
-                        commitSwap()
-                    }
-                }
-            }
-
-            override fun onRenderedFirstFrame() {
-                if (warmupDone) {
-                    commitSwap()
+                    onShadowReady()
                 }
             }
 
@@ -739,7 +810,7 @@ class VideoDetailActivity : ComponentActivity() {
         }
         shadow.addListener(shadowListener)
         if (shadow.playbackState == Player.STATE_READY) {
-            beginLockstepSync()
+            onShadowReady()
         }
 
         val timeout = Runnable { failSwitch("准备超时") }

@@ -1,6 +1,6 @@
 # 缺少 `ctts` 的 B 帧 MP4 低帧率掉帧问题：根因与修复方案
 
-> 状态：v3.4.5（合并提交 `89387e5`，PR #8）已修复缺 `ctts` 坏文件，但随后在 [Issue #9](https://github.com/Nigtunt/davplayer/issues/9) 中确认其自检测存在 P0 误伤回归（会误开于多 GOP / 非 30fps 的正常带 `ctts` B 帧及纯 IPPP 视频）。**本分支已完成 `Mp4PocTimestampFix.kt` 三态重构与回归测试补齐（待发 v3.4.6）。**
+> 状态：v3.4.5（合并提交 `89387e5`，PR #8）已修复缺 `ctts` 坏文件，但随后在 [Issue #9](https://github.com/Nigtunt/davplayer/issues/9) 中确认其自检测存在 P0 误伤回归（会误开于多 GOP / 非 30fps 的正常带 `ctts` B 帧及纯 IPPP 视频）。**已于 Android v3.4.6（versionCode 25）完成 `Mp4PocTimestampFix.kt` 三态重构与回归测试补齐并正式发布。**
 > 中间验证版本 `v3.4.2`、`v3.4.3`、`v3.4.4` 的 GitHub Release 与 tag 已清理。
 
 ---
