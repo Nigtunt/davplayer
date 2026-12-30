@@ -251,6 +251,58 @@ class WebDavClient(baseUrl: String, username: String, password: String) {
         moveViaOpenListApi(from, to)
     }
 
+    /** 在 [parentPath] 下创建新文件夹，返回新目录的 href（保证以 / 结尾） */
+    suspend fun mkdir(parentPath: String, folderName: String): String = withContext(Dispatchers.IO) {
+        val cleanName = folderName.trim()
+        if (cleanName.isBlank()) throw IOException("文件夹名称不能为空")
+        if ('/' in cleanName || '\\' in cleanName || cleanName == "." || cleanName == "..") {
+            throw IOException("文件夹名称不能包含斜杠或为 . / ..")
+        }
+        val parentNorm = if (parentPath.endsWith("/")) parentPath else "$parentPath/"
+        val encodedLeaf = java.net.URLEncoder.encode(cleanName, "UTF-8").replace("+", "%20")
+        val targetHref = parentNorm.trimEnd('/') + "/" + encodedLeaf + "/"
+
+        val api = apiBase
+        val parentApiDir = apiPathOf(parentNorm)
+        if (api != null && user.isNotBlank() && parentApiDir != null) {
+            val token = ensureOpenListToken(api)
+            val fullPath = (if (parentApiDir == "/") "" else parentApiDir.trimEnd('/')) + "/" + cleanName
+            val body = org.json.JSONObject()
+                .put("path", fullPath)
+                .toString()
+                .toRequestBody("application/json; charset=utf-8".toMediaType())
+            http.newCall(
+                Request.Builder().url("$api/api/fs/mkdir")
+                    .header("Authorization", token)
+                    .post(body)
+                    .build()
+            ).execute().use { resp ->
+                val text = runCatching { resp.body?.string() }.getOrNull().orEmpty().trim()
+                val json = runCatching { org.json.JSONObject(text) }.getOrNull()
+                val code = json?.optInt("code", resp.code) ?: resp.code
+                if (resp.code in 200..299 && code == 200) {
+                    AppLog.log("HTTP", "MKDIR 经 OpenList API 成功 $fullPath")
+                    return@withContext targetHref
+                }
+                val msg = json?.optString("message").orEmpty()
+                AppLog.log("HTTP", "OpenList API 新建文件夹失败 HTTP ${resp.code} code=$code $msg")
+                throw IOException("新建文件夹失败: HTTP ${resp.code}${if (msg.isNotBlank()) " $msg" else ""}")
+            }
+        }
+
+        val reqBuilder = Request.Builder()
+            .url(fileUrl(targetHref))
+            .method("MKCOL", ByteArray(0).toRequestBody(null))
+        authHeaders().forEach { (k, v) -> reqBuilder.header(k, v) }
+        http.newCall(reqBuilder.build()).execute().use { resp ->
+            if (resp.code !in 200..299) {
+                throw IOException("新建文件夹失败: HTTP ${resp.code} ${resp.message}")
+            }
+            AppLog.log("HTTP", "MKCOL 成功 $targetHref")
+            targetHref
+        }
+    }
+
     private fun decodePercent(raw: String): String =
         runCatching { URLDecoder.decode(raw.replace("+", "%2B"), "UTF-8") }.getOrDefault(raw)
 
@@ -260,6 +312,29 @@ class WebDavClient(baseUrl: String, username: String, password: String) {
         val path = davPathOf(href)
         if (!path.startsWith("$prefix/")) return null
         return decodePercent(path.removePrefix(prefix)).trimEnd('/').ifEmpty { "/" }
+    }
+
+    private fun ensureOpenListToken(api: String): String = openListToken ?: run {
+        val body = org.json.JSONObject()
+            .put("username", user)
+            .put("password", pass)
+            .toString()
+            .toRequestBody("application/json; charset=utf-8".toMediaType())
+        http.newCall(
+            Request.Builder().url("$api/api/auth/login").post(body).build()
+        ).execute().use { resp ->
+            val text = runCatching { resp.body?.string() }.getOrNull().orEmpty()
+            val json = runCatching { org.json.JSONObject(text) }.getOrNull()
+            val t = json?.optJSONObject("data")?.optString("token").orEmpty()
+            if (resp.code !in 200..299 || t.isBlank()) {
+                val code = json?.optInt("code") ?: resp.code
+                val msg = json?.optString("message").orEmpty()
+                AppLog.log("HTTP", "OpenList API 登录失败 HTTP ${resp.code} code=$code $msg")
+                throw IOException("OpenList API 登录失败（HTTP ${resp.code}${if (msg.isNotBlank()) " $msg" else ""}）")
+            }
+            openListToken = t
+            t
+        }
     }
 
     /** 直接调用 OpenList/AList 的登录与移动接口 */
@@ -277,28 +352,7 @@ class WebDavClient(baseUrl: String, username: String, password: String) {
         val srcDir = src.substringBeforeLast('/', "").ifBlank { "/" }
         val dstDir = dst.substringBeforeLast('/', "").ifBlank { "/" }
 
-        val token = openListToken ?: run {
-            val body = org.json.JSONObject()
-                .put("username", user)
-                .put("password", pass)
-                .toString()
-                .toRequestBody("application/json; charset=utf-8".toMediaType())
-            http.newCall(
-                Request.Builder().url("$api/api/auth/login").post(body).build()
-            ).execute().use { resp ->
-                val text = runCatching { resp.body?.string() }.getOrNull().orEmpty()
-                val json = runCatching { org.json.JSONObject(text) }.getOrNull()
-                val t = json?.optJSONObject("data")?.optString("token").orEmpty()
-                if (resp.code !in 200..299 || t.isBlank()) {
-                    val code = json?.optInt("code") ?: resp.code
-                    val msg = json?.optString("message").orEmpty()
-                    AppLog.log("HTTP", "OpenList API 登录失败 HTTP ${resp.code} code=$code $msg")
-                    throw IOException("移动失败: OpenList API 登录失败（HTTP ${resp.code}${if (msg.isNotBlank()) " $msg" else ""}）")
-                }
-                openListToken = t
-                t
-            }
-        }
+        val token = ensureOpenListToken(api)
 
         val body = org.json.JSONObject()
             .put("src_dir", srcDir)

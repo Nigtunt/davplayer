@@ -5,8 +5,14 @@ import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
+import android.view.View
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -16,10 +22,16 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalView
+import androidx.core.app.ActivityOptionsCompat
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -84,6 +96,8 @@ import androidx.compose.material.icons.filled.SortByAlpha
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.ViewList
+import androidx.compose.material.icons.rounded.Checklist
+import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
@@ -134,9 +148,10 @@ fun startVideoDetail(
     subtitleName: String? = null,
     subtitleSize: Long = 0L,
     size: Long = 0L,
-    lastModified: Long = 0L
+    lastModified: Long = 0L,
+    sourceView: View? = null
 ) {
-    ctx.startActivity(Intent(ctx, VideoDetailActivity::class.java).apply {
+    val intent = Intent(ctx, VideoDetailActivity::class.java).apply {
         putExtra(VideoDetailActivity.EXTRA_HREF, href)
         putExtra(VideoDetailActivity.EXTRA_TITLE, title)
         putExtra(VideoDetailActivity.EXTRA_POSITION, positionMs)
@@ -145,7 +160,17 @@ fun startVideoDetail(
         putExtra(VideoDetailActivity.EXTRA_SUBTITLE_SIZE, subtitleSize)
         putExtra(VideoDetailActivity.EXTRA_SIZE, size)
         putExtra(VideoDetailActivity.EXTRA_LAST_MODIFIED, lastModified)
-    })
+    }
+    val options = if (sourceView != null && sourceView.width > 0 && sourceView.height > 0) {
+        ActivityOptionsCompat.makeScaleUpAnimation(
+            sourceView,
+            0,
+            0,
+            sourceView.width,
+            sourceView.height
+        ).toBundle()
+    } else null
+    ctx.startActivity(intent, options)
 }
 
 @Composable
@@ -247,35 +272,47 @@ fun App() {
     }
 
     DavThemeProvider(dark) {
-        Scaffold(
-            containerColor = MaterialTheme.colorScheme.background,
-            bottomBar = { PulseBottomBar(tab) { tab = it } }
-        ) { padding ->
-            Box(Modifier.padding(padding).fillMaxSize()) {
-                when (tab) {
-                    Tab.Browse -> BrowseScreen(
-                        settings = settings,
-                        sourcesVersion = sourcesVersion,
-                        listStates = listStates,
-                        targetPath = browseTarget,
-                        onTargetConsumed = { browseTarget = null }
-                    )
-                    Tab.Komga -> KomgaScreen(
-                        settings = settings,
-                        dark = dark,
-                        onToggleTheme = {
-                            themeMode = if (dark) "light" else "dark"
-                            settings.themeMode = themeMode
+        DavSharedTransitionHost {
+            Scaffold(
+                containerColor = MaterialTheme.colorScheme.background,
+                bottomBar = { PulseBottomBar(tab) { tab = it } }
+            ) { padding ->
+                AnimatedContent(
+                    targetState = tab,
+                    transitionSpec = {
+                        fadeIn(tween(MotionTokens.FadeInMs)) togetherWith
+                            fadeOut(tween(MotionTokens.FadeOutMs))
+                    },
+                    label = "tabTransition",
+                    modifier = Modifier.padding(padding).fillMaxSize()
+                ) { activeTab ->
+                    CompositionLocalProvider(LocalAnimatedVisibilityScope provides this) {
+                        when (activeTab) {
+                            Tab.Browse -> BrowseScreen(
+                                settings = settings,
+                                sourcesVersion = sourcesVersion,
+                                listStates = listStates,
+                                targetPath = browseTarget,
+                                onTargetConsumed = { browseTarget = null }
+                            )
+                            Tab.Komga -> KomgaScreen(
+                                settings = settings,
+                                dark = dark,
+                                onToggleTheme = {
+                                    themeMode = if (dark) "light" else "dark"
+                                    settings.themeMode = themeMode
+                                }
+                            )
+                            Tab.History -> HistoryScreen(onJumpToDir = { jumpToVideoDir(it) })
+                            Tab.Settings -> SettingsScreen(
+                                settings,
+                                onChanged = { sourcesVersion++ },
+                                themeMode = themeMode,
+                                onThemeChange = { themeMode = it },
+                                update = update
+                            )
                         }
-                    )
-                    Tab.History -> HistoryScreen(onJumpToDir = { jumpToVideoDir(it) })
-                    Tab.Settings -> SettingsScreen(
-                        settings,
-                        onChanged = { sourcesVersion++ },
-                        themeMode = themeMode,
-                        onThemeChange = { themeMode = it },
-                        update = update
-                    )
+                    }
                 }
             }
         }
@@ -295,11 +332,23 @@ fun App() {
     }
 }
 
-/** 底部导航：无硬分割线，白色浮层 + 选中主色胶囊 */
+/** 底部导航：光学毛玻璃悬浮栏 + 物理按压缩放 + 选中主色胶囊 */
 @Composable
 private fun PulseBottomBar(tab: Tab, onSelect: (Tab) -> Unit) {
     val extra = davExtra()
-    Surface(color = MaterialTheme.colorScheme.surface, shadowElevation = 8.dp) {
+    GlassSurface(
+        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+        style = GlassStyle.FLOATING_BAR,
+        dark = extra.isDark,
+        modifier = Modifier
+            .fillMaxWidth()
+            .shadow(
+                elevation = if (extra.isDark) 0.dp else 10.dp,
+                shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+                ambientColor = Color(0x120F172A),
+                spotColor = Color(0x120F172A)
+            )
+    ) {
         Row(
             Modifier
                 .fillMaxWidth()
@@ -309,20 +358,31 @@ private fun PulseBottomBar(tab: Tab, onSelect: (Tab) -> Unit) {
             Tab.entries.forEach { t ->
                 val selected = tab == t
                 val color = if (selected) MaterialTheme.colorScheme.primary else extra.textMuted
+                val pillScale by animateFloatAsState(
+                    targetValue = if (selected) 1f else 0.88f,
+                    animationSpec = MotionTokens.SnappyFloatSpec,
+                    label = "navPillScale"
+                )
                 Column(
                     Modifier
                         .weight(1f)
                         .fillMaxHeight()
-                        .clickable { onSelect(t) },
+                        .pressScaleClickable(pressedScale = MotionTokens.PressScaleCompact) {
+                            onSelect(t)
+                        },
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center
                 ) {
                     Box(
                         Modifier
-                            .size(30.dp)
+                            .size(32.dp)
+                            .graphicsLayer {
+                                scaleX = pillScale
+                                scaleY = pillScale
+                            }
                             .clip(CircleShape)
                             .background(
-                                if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.10f)
+                                if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
                                 else Color.Transparent
                             ),
                         contentAlignment = Alignment.Center
@@ -341,7 +401,7 @@ private fun PulseBottomBar(tab: Tab, onSelect: (Tab) -> Unit) {
     }
 }
 
-/** 筛选胶囊：白底细描边，选中主色 */
+/** 筛选胶囊：白底细描边，选中主色，支持物理按压缩放与等宽数字计数 */
 @Composable
 fun PulseChip(label: String, selected: Boolean, onClick: () -> Unit) {
     val extra = davExtra()
@@ -350,14 +410,16 @@ fun PulseChip(label: String, selected: Boolean, onClick: () -> Unit) {
             .clip(RoundedCornerShape(50))
             .background(if (selected) MaterialTheme.colorScheme.primary else extra.pill)
             .border(1.dp, if (selected) Color.Transparent else extra.hairline, RoundedCornerShape(50))
-            .clickable(onClick = onClick)
+            .pressScaleClickable(pressedScale = MotionTokens.PressScaleCompact, onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 6.dp)
     ) {
         Text(
             label,
-            fontSize = 11.sp,
-            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-            color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+            style = tnumStyle(
+                fontSize = 11.sp,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+            )
         )
     }
 }
@@ -388,6 +450,7 @@ fun BrowseScreen(
     onTargetConsumed: () -> Unit = {}
 ) {
     val ctx = LocalContext.current
+    val hostView = LocalView.current
     val historyStore = remember { HistoryStore(ctx) }
 
     val sources = remember(sourcesVersion) { settings.getSources() }
@@ -543,7 +606,8 @@ fun BrowseScreen(
                     subtitleName = subtitle?.name,
                     subtitleSize = subtitle?.size ?: 0L,
                     size = entry.size,
-                    lastModified = entry.lastModified
+                    lastModified = entry.lastModified,
+                    sourceView = hostView
                 )
             }
         } else if (isSubtitleFile(entry.name)) {
@@ -593,9 +657,10 @@ fun BrowseScreen(
         )
 
         when {
-            loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
-            }
+            loading -> BrowseShimmerPlaceholder(
+                gridView = gridView,
+                modifier = Modifier.fillMaxSize()
+            )
             error != null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text("加载失败：$error", color = MaterialTheme.colorScheme.error, fontSize = 13.sp)
@@ -627,9 +692,16 @@ fun BrowseScreen(
                             )
                         }
                         if (gridView) {
-                            items(folders.chunked(2), key = { row -> row.joinToString("|") { it.href } }) { row ->
+                            itemsIndexed(
+                                folders.chunked(2),
+                                key = { _, row -> row.joinToString("|") { it.href } }
+                            ) { idx, row ->
                                 Row(
-                                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .animateItem(placementSpec = MotionTokens.ListPlacementSpec)
+                                        .staggeredListEntrance(idx, resetKey = path)
+                                        .padding(horizontal = 16.dp, vertical = 4.dp),
                                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
                                     row.forEach { folder ->
@@ -644,12 +716,18 @@ fun BrowseScreen(
                                 }
                             }
                         } else {
-                            items(folders, key = { it.href }) { folder ->
-                                FolderListCard(
-                                    entry = folder,
-                                    onClick = { openFolder(folder) },
-                                    onMore = { actionTarget = folder }
-                                )
+                            itemsIndexed(folders, key = { _, item -> item.href }) { idx, folder ->
+                                Box(
+                                    Modifier
+                                        .animateItem(placementSpec = MotionTokens.ListPlacementSpec)
+                                        .staggeredListEntrance(idx, resetKey = path)
+                                ) {
+                                    FolderListCard(
+                                        entry = folder,
+                                        onClick = { openFolder(folder) },
+                                        onMore = { actionTarget = folder }
+                                    )
+                                }
                             }
                         }
                     }
@@ -666,12 +744,16 @@ fun BrowseScreen(
                             )
                         }
                         if (gridView) {
-                            items(
+                            itemsIndexed(
                                 filesForFilter.chunked(2),
-                                key = { row -> row.joinToString("|") { it.href } }
-                            ) { row ->
+                                key = { _, row -> row.joinToString("|") { it.href } }
+                            ) { idx, row ->
                                 Row(
-                                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .animateItem(placementSpec = MotionTokens.ListPlacementSpec)
+                                        .staggeredListEntrance(idx + folders.size / 2, resetKey = path)
+                                        .padding(horizontal = 16.dp, vertical = 4.dp),
                                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
                                     row.forEach { entry ->
@@ -698,17 +780,23 @@ fun BrowseScreen(
                                 }
                             }
                         } else {
-                            items(filesForFilter, key = { it.href }) { entry ->
-                                SwipeableBrowseRow(
-                                    entry = entry,
-                                    history = historyMap[canonicalVideoKey(entry.href)],
-                                    historyStore = historyStore,
-                                    resumeTick = resumeTick,
-                                    onClick = { openFileEntry(entry) },
-                                    onMore = { actionTarget = entry },
-                                    onDelete = { deleteTarget = entry },
-                                    onMove = { moveTarget = entry }
-                                )
+                            itemsIndexed(filesForFilter, key = { _, item -> item.href }) { idx, entry ->
+                                Box(
+                                    Modifier
+                                        .animateItem(placementSpec = MotionTokens.ListPlacementSpec)
+                                        .staggeredListEntrance(idx + folders.size, resetKey = path)
+                                ) {
+                                    SwipeableBrowseRow(
+                                        entry = entry,
+                                        history = historyMap[canonicalVideoKey(entry.href)],
+                                        historyStore = historyStore,
+                                        resumeTick = resumeTick,
+                                        onClick = { openFileEntry(entry) },
+                                        onMore = { actionTarget = entry },
+                                        onDelete = { deleteTarget = entry },
+                                        onMove = { moveTarget = entry }
+                                    )
+                                }
                             }
                         }
                     }
@@ -761,6 +849,7 @@ fun BrowseScreen(
             rootPath = client.rootPath,
             busy = actionBusy,
             onDismiss = { if (!actionBusy) moveTarget = null },
+            onFolderCreated = { createdParent -> listCache.remove(createdParent) },
             onPick = { dir ->
                 actionBusy = true
                 scope.launch {
@@ -794,7 +883,12 @@ fun BrowseScreen(
 
     actionTarget?.let { target ->
         ModalBottomSheet(onDismissRequest = { actionTarget = null }) {
-            Column(Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, bottom = 24.dp)) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .dialogPopIn()
+                    .padding(start = 20.dp, end = 20.dp, bottom = 24.dp)
+            ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(
                         Modifier
@@ -968,7 +1062,13 @@ private fun ModernBrowseHeader(
     var sourceMenuOpen by remember { mutableStateOf(false) }
     val extra = davExtra()
 
-    Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background)) {
+    GlassSurface(
+        shape = RectangleShape,
+        style = GlassStyle.FLOATING_BAR,
+        dark = extra.isDark,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+    Column(Modifier.fillMaxWidth()) {
         Row(
             Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp, top = 8.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically
@@ -988,7 +1088,7 @@ private fun ModernBrowseHeader(
                         .clip(RoundedCornerShape(11.dp))
                         .background(MaterialTheme.colorScheme.surface)
                         .border(1.dp, extra.hairline, RoundedCornerShape(11.dp))
-                        .clickable { sourceMenuOpen = true }
+                        .pressScaleClickable(pressedScale = MotionTokens.PressScaleCard) { sourceMenuOpen = true }
                         .padding(horizontal = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -1126,6 +1226,7 @@ private fun ModernBrowseHeader(
             }
         }
     }
+    }
 }
 
 @Composable
@@ -1135,13 +1236,23 @@ private fun HeaderCircleButton(
     enabled: Boolean = true,
     onClick: () -> Unit
 ) {
+    val extra = davExtra()
     Box(
         Modifier
             .size(40.dp)
-            .shadow(2.dp, CircleShape, ambientColor = Color(0x0A101828))
+            .shadow(
+                elevation = if (extra.isDark) 0.dp else 2.dp,
+                shape = CircleShape,
+                ambientColor = Color(0x0A101828)
+            )
             .clip(CircleShape)
             .background(MaterialTheme.colorScheme.surface)
-            .clickable(enabled = enabled, onClick = onClick),
+            .border(1.dp, extra.hairline, CircleShape)
+            .pressScaleClickable(
+                enabled = enabled,
+                pressedScale = MotionTokens.PressScaleCompact,
+                onClick = onClick
+            ),
         contentAlignment = Alignment.Center
     ) {
         Icon(
@@ -1180,7 +1291,7 @@ private fun BrowseSectionTitle(
             fontWeight = FontWeight.Bold,
             color = MaterialTheme.colorScheme.onSurface
         )
-        Text("  $count", fontSize = 11.sp, color = extra.textMuted)
+        Text("  $count", style = tnumStyle(fontSize = 11.sp, color = extra.textMuted))
         if (trailing != null) {
             Spacer(Modifier.weight(1f))
             Text(trailing, fontSize = 10.sp, color = extra.textMuted)
@@ -1211,10 +1322,15 @@ private fun BrowseRow(
         Modifier
             .fillMaxWidth()
             .padding(horizontal = 8.dp, vertical = 4.dp)
-            .shadow(2.dp, RoundedCornerShape(16.dp), ambientColor = Color(0x0A101828))
+            .shadow(
+                elevation = if (extra.isDark) 0.dp else 2.dp,
+                shape = RoundedCornerShape(16.dp),
+                ambientColor = Color(0x0A101828)
+            )
             .clip(RoundedCornerShape(16.dp))
             .background(MaterialTheme.colorScheme.surface)
-            .clickable(onClick = onClick)
+            .border(1.dp, extra.hairline, RoundedCornerShape(16.dp))
+            .pressScaleClickable(onClick = onClick)
             .padding(8.dp),
         verticalAlignment = Alignment.Top
     ) {
@@ -1249,16 +1365,13 @@ private fun BrowseRow(
             } else {
                 FileCover(historyStore, entry.href, resumeTick, Modifier.fillMaxSize())
                 meta.labels.firstOrNull()?.let { label ->
-                    Box(
-                        Modifier
+                    VideoSpecBadge(
+                        label = label,
+                        onMediaOverlay = true,
+                        modifier = Modifier
                             .align(Alignment.TopStart)
                             .padding(5.dp)
-                            .clip(RoundedCornerShape(5.dp))
-                            .background(Color.Black.copy(alpha = 0.62f))
-                            .padding(horizontal = 5.dp, vertical = 2.dp)
-                    ) {
-                        Text(label, color = Color.White, fontSize = 8.sp, fontWeight = FontWeight.Bold)
-                    }
+                    )
                 }
                 val progress = history?.progress ?: 0f
                 if (progress > 0f) {
@@ -1325,8 +1438,7 @@ private fun BrowseRow(
                         append(formatSize(entry.size))
                         formatDavModified(entry.lastModified)?.let { append(" · $it") }
                     },
-                    fontSize = 9.sp,
-                    color = extra.textMuted,
+                    style = tnumStyle(fontSize = 9.sp, color = extra.textMuted),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
@@ -1335,9 +1447,11 @@ private fun BrowseRow(
                     history?.let {
                         Text(
                             "看到 ${formatMs(it.positionMs)}",
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = DavTheme.Coral,
+                            style = tnumStyle(
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = DavTheme.Coral
+                            ),
                             maxLines = 1
                         )
                     }
@@ -1366,10 +1480,15 @@ private fun FolderListCard(
         Modifier
             .fillMaxWidth()
             .padding(horizontal = 8.dp, vertical = 4.dp)
-            .shadow(2.dp, RoundedCornerShape(16.dp), ambientColor = Color(0x0A101828))
+            .shadow(
+                elevation = if (extra.isDark) 0.dp else 2.dp,
+                shape = RoundedCornerShape(16.dp),
+                ambientColor = Color(0x0A101828)
+            )
             .clip(RoundedCornerShape(16.dp))
             .background(MaterialTheme.colorScheme.surface)
-            .clickable(onClick = onClick)
+            .border(1.dp, extra.hairline, RoundedCornerShape(16.dp))
+            .pressScaleClickable(onClick = onClick)
             .padding(8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -1419,10 +1538,15 @@ private fun FolderGridCard(
     val extra = davExtra()
     Column(
         modifier
-            .shadow(2.dp, RoundedCornerShape(16.dp), ambientColor = Color(0x0A101828))
+            .shadow(
+                elevation = if (extra.isDark) 0.dp else 2.dp,
+                shape = RoundedCornerShape(16.dp),
+                ambientColor = Color(0x0A101828)
+            )
             .clip(RoundedCornerShape(16.dp))
             .background(MaterialTheme.colorScheme.surface)
-            .clickable(onClick = onClick)
+            .border(1.dp, extra.hairline, RoundedCornerShape(16.dp))
+            .pressScaleClickable(onClick = onClick)
             .padding(12.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1472,10 +1596,15 @@ private fun VideoGridCard(
     val meta = parseVideoMeta(entry.name)
     Column(
         modifier
-            .shadow(2.dp, RoundedCornerShape(16.dp), ambientColor = Color(0x0A101828))
+            .shadow(
+                elevation = if (extra.isDark) 0.dp else 2.dp,
+                shape = RoundedCornerShape(16.dp),
+                ambientColor = Color(0x0A101828)
+            )
             .clip(RoundedCornerShape(16.dp))
             .background(MaterialTheme.colorScheme.surface)
-            .clickable(onClick = onClick)
+            .border(1.dp, extra.hairline, RoundedCornerShape(16.dp))
+            .pressScaleClickable(onClick = onClick)
     ) {
         Box(
             Modifier
@@ -1485,16 +1614,13 @@ private fun VideoGridCard(
         ) {
             FileCover(historyStore, entry.href, resumeTick, Modifier.fillMaxSize())
             meta.labels.firstOrNull()?.let { label ->
-                Box(
-                    Modifier
+                VideoSpecBadge(
+                    label = label,
+                    onMediaOverlay = true,
+                    modifier = Modifier
                         .align(Alignment.TopStart)
                         .padding(6.dp)
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(Color.Black.copy(alpha = 0.62f))
-                        .padding(horizontal = 5.dp, vertical = 2.dp)
-                ) {
-                    Text(label, color = Color.White, fontSize = 8.sp, fontWeight = FontWeight.Bold)
-                }
+                )
             }
             Box(
                 Modifier
@@ -1541,8 +1667,7 @@ private fun VideoGridCard(
                     append(formatSize(entry.size))
                     meta.resolution?.let { append(" · $it") }
                 },
-                fontSize = 9.sp,
-                color = extra.textMuted,
+                style = tnumStyle(fontSize = 9.sp, color = extra.textMuted),
                 maxLines = 1
             )
         }
@@ -1560,10 +1685,15 @@ private fun SubtitleGridCard(
     val isSubtitle = isSubtitleFile(entry.name)
     Column(
         modifier
-            .shadow(2.dp, RoundedCornerShape(16.dp), ambientColor = Color(0x0A101828))
+            .shadow(
+                elevation = if (extra.isDark) 0.dp else 2.dp,
+                shape = RoundedCornerShape(16.dp),
+                ambientColor = Color(0x0A101828)
+            )
             .clip(RoundedCornerShape(16.dp))
             .background(MaterialTheme.colorScheme.surface)
-            .clickable(onClick = onClick)
+            .border(1.dp, extra.hairline, RoundedCornerShape(16.dp))
+            .pressScaleClickable(onClick = onClick)
             .padding(12.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1711,12 +1841,19 @@ private fun MoveFileDialog(
     rootPath: String,
     busy: Boolean,
     onDismiss: () -> Unit,
+    onFolderCreated: (String) -> Unit = {},
     onPick: (String) -> Unit
 ) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
     var path by remember(entry.href, initialPath) { mutableStateOf(initialPath) }
     var dirs by remember { mutableStateOf<List<DavEntry>?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var reload by remember { mutableStateOf(0) }
+    var showCreateFolder by remember { mutableStateOf(false) }
+    var newFolderName by remember { mutableStateOf("") }
+    var createError by remember { mutableStateOf<String?>(null) }
+    var creating by remember { mutableStateOf(false) }
 
     LaunchedEffect(path, reload) {
         dirs = null
@@ -1729,10 +1866,10 @@ private fun MoveFileDialog(
     val atRoot = path.trimEnd('/') == rootPath.trimEnd('/')
     val crumbs = davBreadcrumbs(rootPath, path)
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!busy && !creating) onDismiss() },
         title = { Text(if (entry.isDir) "移动文件夹" else "移动文件") },
         text = {
-            Column {
+            Column(Modifier.fillMaxWidth().height(380.dp)) {
                 Text(
                     entry.name,
                     fontSize = 13.sp,
@@ -1767,19 +1904,39 @@ private fun MoveFileDialog(
                         }
                     }
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     TextButton(
                         onClick = {
                             val parent = davParentPath(path)
                             path = if (parent.startsWith(rootPath)) parent else rootPath
                         },
-                        enabled = !atRoot
+                        enabled = !atRoot && !busy
                     ) {
                         Text("↑ 上级")
                     }
+                    TextButton(
+                        onClick = {
+                            newFolderName = ""
+                            createError = null
+                            showCreateFolder = true
+                        },
+                        enabled = !busy
+                    ) {
+                        Icon(
+                            Icons.Rounded.CreateNewFolder,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("新建文件夹")
+                    }
                     Spacer(Modifier.weight(1f))
-                    TextButton(onClick = { reload++ }) { Text("刷新") }
+                    TextButton(onClick = { reload++ }, enabled = !busy) { Text("刷新") }
                 }
+                HorizontalDivider(color = davExtra().hairline)
                 val currentDirs = dirs?.filterNot { dir ->
                     // 文件夹不能移动到自身或其子目录里
                     entry.isDir && (
@@ -1787,32 +1944,51 @@ private fun MoveFileDialog(
                             dir.href.trimEnd('/').startsWith(entry.href.trimEnd('/') + "/")
                         )
                 }
-                when {
-                    error != null -> Text("加载失败：$error", color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
-                    currentDirs == null -> Box(
-                        Modifier.fillMaxWidth().padding(20.dp),
-                        contentAlignment = Alignment.Center
-                    ) { CircularProgressIndicator() }
-                    currentDirs.isEmpty() -> Text(
-                        "没有可移动到的子文件夹，可以直接移动到这里",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    else -> {
-                        LazyColumn(Modifier.heightIn(max = 280.dp)) {
-                            items(currentDirs, key = { it.href }) { dir ->
-                                Row(
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .clickable {
-                                            path = if (dir.href.endsWith("/")) dir.href else dir.href + "/"
-                                        }
-                                        .padding(vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Icon(Icons.Default.Folder, null, tint = MaterialTheme.colorScheme.primary)
-                                    Spacer(Modifier.width(8.dp))
-                                    Text(dir.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Box(Modifier.fillMaxWidth().weight(1f)) {
+                    when {
+                        error != null -> Column(
+                            Modifier.fillMaxSize().padding(16.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Text(
+                                "加载失败：$error",
+                                color = MaterialTheme.colorScheme.error,
+                                fontSize = 12.sp
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            TextButton(onClick = { reload++ }) { Text("重试") }
+                        }
+                        currentDirs == null -> Box(
+                            Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center
+                        ) { CircularProgressIndicator() }
+                        currentDirs.isEmpty() -> Box(
+                            Modifier.fillMaxSize().padding(16.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                "没有可移动到的子文件夹，可以直接移动到这里或点「新建文件夹」",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        else -> {
+                            LazyColumn(Modifier.fillMaxSize()) {
+                                items(currentDirs, key = { it.href }) { dir ->
+                                    Row(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                path = if (dir.href.endsWith("/")) dir.href else dir.href + "/"
+                                            }
+                                            .padding(vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(Icons.Default.Folder, null, tint = MaterialTheme.colorScheme.primary)
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(dir.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
                                 }
                             }
                         }
@@ -1823,13 +1999,78 @@ private fun MoveFileDialog(
         confirmButton = {
             TextButton(
                 onClick = { onPick(if (path.endsWith("/")) path else "$path/") },
-                enabled = !busy
+                enabled = !busy && !creating
             ) { Text(if (busy) "移动中…" else "移动到这里") }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss, enabled = !busy) { Text("取消") }
+            TextButton(onClick = onDismiss, enabled = !busy && !creating) { Text("取消") }
         }
     )
+
+    if (showCreateFolder) {
+        AlertDialog(
+            onDismissRequest = { if (!creating) showCreateFolder = false },
+            title = { Text("新建文件夹") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "创建位置：${decodeName(path).ifBlank { "根目录" }}",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    OutlinedTextField(
+                        value = newFolderName,
+                        onValueChange = { newFolderName = it; createError = null },
+                        label = { Text("文件夹名称") },
+                        singleLine = true,
+                        enabled = !creating,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    createError?.let {
+                        Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !creating,
+                    onClick = {
+                        val name = newFolderName.trim()
+                        if (name.isBlank()) {
+                            createError = "请输入文件夹名称"
+                            return@TextButton
+                        }
+                        if ('/' in name || '\\' in name || name == "." || name == "..") {
+                            createError = "名称不能包含斜杠或为 . / .."
+                            return@TextButton
+                        }
+                        creating = true
+                        createError = null
+                        scope.launch {
+                            runCatching { client.mkdir(path, name) }
+                                .onSuccess { newHref ->
+                                    onFolderCreated(path)
+                                    showCreateFolder = false
+                                    path = newHref
+                                    reload++
+                                    Toast.makeText(ctx, "已创建「$name」", Toast.LENGTH_SHORT).show()
+                                }
+                                .onFailure { e ->
+                                    createError = e.message ?: "新建失败"
+                                }
+                            creating = false
+                        }
+                    }
+                ) { Text(if (creating) "创建中…" else "创建") }
+            },
+            dismissButton = {
+                TextButton(enabled = !creating, onClick = { showCreateFolder = false }) { Text("取消") }
+            }
+        )
+    }
 }
 
 /**
@@ -1878,19 +2119,34 @@ fun ExpandableName(
 /** 文件列表中的封面缩略图：已有封面才显示，否则显示默认图标 */
 @Composable
 fun FileCover(store: HistoryStore, href: String, tick: Int = 0, modifier: Modifier = Modifier) {
+    var loaded by remember(href, tick) { mutableStateOf(false) }
     val bitmap by produceState<ImageBitmap?>(null, href, tick) {
         value = withContext(Dispatchers.IO) {
             val f = store.coverFile(href)
             if (f.exists()) BitmapFactory.decodeFile(f.absolutePath)?.asImageBitmap() else null
         }
+        loaded = true
     }
     val b = bitmap
-    if (b != null) {
-        Image(b, null, modifier, contentScale = ContentScale.Crop)
-    } else {
-        Box(modifier, contentAlignment = Alignment.Center) {
+    val alpha by animateFloatAsState(
+        targetValue = if (b != null) 1f else 0f,
+        animationSpec = tween(MotionTokens.FadeInMs),
+        label = "coverFade"
+    )
+    Box(modifier.davShimmer(active = !loaded), contentAlignment = Alignment.Center) {
+        if (b != null) {
+            Image(
+                b,
+                null,
+                Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { this.alpha = alpha },
+                contentScale = ContentScale.Crop
+            )
+        } else if (loaded) {
             Icon(
-                Icons.Default.Movie, null,
+                Icons.Default.Movie,
+                null,
                 tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
                 modifier = Modifier.size(24.dp)
             )
@@ -1951,7 +2207,28 @@ fun HistoryScreen(onJumpToDir: (String) -> Unit = {}) {
     val syncRev = VideoSyncManager.revision
     val items = remember(resumeTick, syncRev) { store.list() }
     val syncScope = rememberCoroutineScope()
+    val haptics = rememberDavHaptics()
     val fmt = remember { SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()) }
+
+    var selectMode by remember { mutableStateOf(false) }
+    var selectedHrefs by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var confirmBatchDelete by remember { mutableStateOf(false) }
+
+    LaunchedEffect(seg, items) {
+        if (seg != 0 || items.isEmpty()) {
+            selectMode = false
+            selectedHrefs = emptySet()
+        } else {
+            val valid = items.mapTo(mutableSetOf()) { it.href }
+            val pruned = selectedHrefs.intersect(valid)
+            if (pruned != selectedHrefs) selectedHrefs = pruned
+        }
+    }
+
+    BackHandler(enabled = selectMode) {
+        selectMode = false
+        selectedHrefs = emptySet()
+    }
 
     LaunchedEffect(seg, resumeTick) {
         if (seg == 0 && settings.videoSyncPath.isNotBlank()) {
@@ -1994,13 +2271,22 @@ fun HistoryScreen(onJumpToDir: (String) -> Unit = {}) {
         ) {
             Column(Modifier.weight(1f)) {
                 Text(
-                    "历史",
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    letterSpacing = (-0.4).sp
+                    if (selectMode) "已选 ${selectedHrefs.size} 项" else "历史",
+                    style = if (selectMode) tnumStyle(
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        letterSpacing = (-0.4).sp
+                    ) else LocalTextStyle.current.copy(
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        letterSpacing = (-0.4).sp
+                    )
                 )
-                val subText = if (seg == 0 && settings.videoSyncPath.isNotBlank()) {
+                val subText = if (selectMode) {
+                    "点击记录勾选或取消，确认后可批量删除"
+                } else if (seg == 0 && settings.videoSyncPath.isNotBlank()) {
                     when {
                         VideoSyncManager.syncing -> "正在同步视频进度…"
                         VideoSyncManager.lastError != null -> "同步失败：${VideoSyncManager.lastError}"
@@ -2012,13 +2298,40 @@ fun HistoryScreen(onJumpToDir: (String) -> Unit = {}) {
                 Text(
                     subText,
                     fontSize = 10.sp,
-                    color = if (seg == 0 && VideoSyncManager.lastError != null && !VideoSyncManager.syncing)
+                    color = if (!selectMode && seg == 0 && VideoSyncManager.lastError != null && !VideoSyncManager.syncing)
                         MaterialTheme.colorScheme.error else extra.textMuted,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            if (seg == 0 && settings.videoSyncPath.isNotBlank()) {
+            if (seg == 0 && items.isNotEmpty()) {
+                if (selectMode) {
+                    val allSelected = selectedHrefs.size == items.size
+                    TextButton(onClick = {
+                        haptics.tick()
+                        selectedHrefs = if (allSelected) emptySet() else items.mapTo(mutableSetOf()) { it.href }
+                    }) {
+                        Text(if (allSelected) "取消全选" else "全选", fontSize = 12.sp)
+                    }
+                    TextButton(onClick = {
+                        selectMode = false
+                        selectedHrefs = emptySet()
+                    }) {
+                        Text("完成", fontSize = 12.sp)
+                    }
+                } else {
+                    TextButton(onClick = {
+                        haptics.confirm()
+                        selectMode = true
+                        selectedHrefs = emptySet()
+                    }) {
+                        Icon(Icons.Rounded.Checklist, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(3.dp))
+                        Text("多选", fontSize = 12.sp)
+                    }
+                }
+            }
+            if (!selectMode && seg == 0 && settings.videoSyncPath.isNotBlank()) {
                 IconButton(
                     enabled = !VideoSyncManager.syncing,
                     onClick = { syncScope.launch { VideoSyncManager.syncNow(ctx) } }
@@ -2057,26 +2370,83 @@ fun HistoryScreen(onJumpToDir: (String) -> Unit = {}) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text("暂无视频播放历史", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-            } else LazyColumn(Modifier.fillMaxSize()) {
+            } else Column(Modifier.fillMaxSize()) {
+                LazyColumn(
+                    Modifier.fillMaxWidth().weight(1f),
+                    contentPadding = PaddingValues(bottom = 8.dp)
+                ) {
                 items(items, key = { it.href }) { item ->
                     var menuOpen by remember(item.href) { mutableStateOf(false) }
-                    Box {
+                    val itemInteraction = remember { MutableInteractionSource() }
+                    val hostView = LocalView.current
+                    val isSelected = item.href in selectedHrefs
+                    Box(Modifier.animateItem(placementSpec = MotionTokens.ListPlacementSpec)) {
                         Row(
                             Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 16.dp, vertical = 5.dp)
-                                .shadow(2.dp, RoundedCornerShape(16.dp), ambientColor = Color(0x0A101828))
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(MaterialTheme.colorScheme.surface)
-                                .combinedClickable(
-                                    onClick = { startVideoDetail(ctx, item.href, item.title, item.positionMs) },
-                                    onLongClick = { menuOpen = true }
+                                .shadow(
+                                    elevation = if (extra.isDark) 0.dp else 2.dp,
+                                    shape = RoundedCornerShape(16.dp),
+                                    ambientColor = Color(0x0A101828)
                                 )
-                                .padding(10.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(
+                                    if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                                    else MaterialTheme.colorScheme.surface
+                                )
+                                .border(
+                                    width = if (isSelected) 1.5.dp else 1.dp,
+                                    color = if (isSelected) MaterialTheme.colorScheme.primary else extra.hairline,
+                                    shape = RoundedCornerShape(16.dp)
+                                )
+                                .pressScale(itemInteraction)
+                                .combinedClickable(
+                                    interactionSource = itemInteraction,
+                                    indication = androidx.compose.foundation.LocalIndication.current,
+                                    onClick = {
+                                        if (selectMode) {
+                                            haptics.tick()
+                                            selectedHrefs = if (isSelected) selectedHrefs - item.href
+                                            else selectedHrefs + item.href
+                                        } else {
+                                            startVideoDetail(
+                                                ctx = ctx,
+                                                href = item.href,
+                                                title = item.title,
+                                                positionMs = item.positionMs,
+                                                sourceView = hostView
+                                            )
+                                        }
+                                    },
+                                    onLongClick = {
+                                        if (selectMode) {
+                                            haptics.tick()
+                                            selectedHrefs = if (isSelected) selectedHrefs - item.href
+                                            else selectedHrefs + item.href
+                                        } else {
+                                            menuOpen = true
+                                        }
+                                    }
+                                )
+                                .padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
+                            if (selectMode) {
+                                Checkbox(
+                                    checked = isSelected,
+                                    onCheckedChange = { checked ->
+                                        haptics.tick()
+                                        selectedHrefs = if (checked) selectedHrefs + item.href
+                                        else selectedHrefs - item.href
+                                    },
+                                    modifier = Modifier.size(32.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                            }
                             Box(
                                 Modifier
-                                    .size(132.dp, 74.dp)
+                                    .size(if (selectMode) 112.dp else 132.dp, if (selectMode) 64.dp else 74.dp)
                                     .clip(RoundedCornerShape(10.dp))
                                     .background(DavTheme.ThumbPlaceholder)
                                     .border(1.dp, extra.hairline, RoundedCornerShape(10.dp)),
@@ -2094,9 +2464,11 @@ fun HistoryScreen(onJumpToDir: (String) -> Unit = {}) {
                                 ) {
                                     Text(
                                         "${formatMs(item.positionMs)} / ${formatMs(item.durationMs)}",
-                                        color = androidx.compose.ui.graphics.Color.White,
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.SemiBold
+                                        style = tnumStyle(
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = Color.White
+                                        )
                                     )
                                 }
                                 // 底部进度
@@ -2117,19 +2489,18 @@ fun HistoryScreen(onJumpToDir: (String) -> Unit = {}) {
                             }
                             Spacer(Modifier.width(12.dp))
                             Column(
-                                Modifier.weight(1f).heightIn(min = 74.dp),
+                                Modifier.weight(1f).heightIn(min = if (selectMode) 64.dp else 74.dp),
                                 verticalArrangement = Arrangement.SpaceBetween
                             ) {
                                 ExpandableName(item.title)
                                 Spacer(Modifier.height(4.dp))
                                 Text(
                                     "已看 ${(item.progress * 100).toInt()}% · ${fmt.format(Date(item.updatedAt))}",
-                                    fontSize = 11.sp,
-                                    color = extra.textMuted
+                                    style = tnumStyle(fontSize = 11.sp, color = extra.textMuted)
                                 )
                             }
                         }
-                        // 长按菜单：跳转到视频所在目录 / 删除记录
+                        // 长按菜单：跳转到视频所在目录 / 多选删除 / 删除记录
                         DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                             DropdownMenuItem(
                                 text = {
@@ -2151,6 +2522,15 @@ fun HistoryScreen(onJumpToDir: (String) -> Unit = {}) {
                                 }
                             )
                             DropdownMenuItem(
+                                text = { Text("多选删除") },
+                                leadingIcon = { Icon(Icons.Rounded.Checklist, null) },
+                                onClick = {
+                                    menuOpen = false
+                                    selectMode = true
+                                    selectedHrefs = setOf(item.href)
+                                }
+                            )
+                            DropdownMenuItem(
                                 text = { Text("删除这条记录") },
                                 leadingIcon = { Icon(Icons.Default.Delete, null) },
                                 onClick = {
@@ -2165,6 +2545,76 @@ fun HistoryScreen(onJumpToDir: (String) -> Unit = {}) {
                         }
                     }
                 }
+                }
+
+                if (selectMode) {
+                    GlassSurface(
+                        shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp),
+                        style = GlassStyle.FLOATING_BAR,
+                        dark = extra.isDark,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                "已选 ${selectedHrefs.size} / ${items.size} 条",
+                                style = tnumStyle(
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            )
+                            Button(
+                                enabled = selectedHrefs.isNotEmpty(),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.error,
+                                    contentColor = MaterialTheme.colorScheme.onError
+                                ),
+                                shape = RoundedCornerShape(10.dp),
+                                onClick = {
+                                    haptics.confirm()
+                                    confirmBatchDelete = true
+                                }
+                            ) {
+                                Icon(Icons.Default.Delete, null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text("删除所选", fontSize = 13.sp)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (confirmBatchDelete) {
+                AlertDialog(
+                    onDismissRequest = { confirmBatchDelete = false },
+                    title = { Text("批量删除播放历史") },
+                    text = { Text("确定删除选中的 ${selectedHrefs.size} 条视频播放记录？${if (settings.videoSyncPath.isNotBlank()) "删除结果会同步到云端。" else ""}") },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            val targets = selectedHrefs
+                            confirmBatchDelete = false
+                            selectMode = false
+                            selectedHrefs = emptySet()
+                            store.removeAll(targets)
+                            resumeTick++
+                            if (settings.videoSyncPath.isNotBlank()) {
+                                VideoSyncManager.syncInBackground(ctx, immediate = true)
+                            }
+                            Toast.makeText(ctx, "已删除 ${targets.size} 条记录", Toast.LENGTH_SHORT).show()
+                        }) {
+                            Text("删除", color = MaterialTheme.colorScheme.error)
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { confirmBatchDelete = false }) { Text("取消") }
+                    }
+                )
             }
         } else {
             // ---------- 漫画历史：服务端 Komga 进度 ----------
@@ -2292,746 +2742,7 @@ private fun HistorySegment(
     }
 }
 
-// ==================== 设置 ====================
-
-/** 分组标签：小号全大写弱化文字 */
-@Composable
-private fun GroupLabel(text: String) {
-    Text(
-        text,
-        fontSize = 11.sp,
-        fontWeight = FontWeight.Bold,
-        letterSpacing = 0.5.sp,
-        color = davExtra().textMuted,
-        modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 18.dp, bottom = 6.dp)
-    )
-}
-
-/** 设置卡片：白色微浮卡片 + 细描边 */
-@Composable
-private fun SettingsBlock(content: @Composable ColumnScope.() -> Unit) {
-    Surface(
-        Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp),
-        shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.surface,
-        shadowElevation = 2.dp,
-        border = BorderStroke(1.dp, davExtra().hairline)
-    ) {
-        Column(content = content)
-    }
-}
-
-@Composable
-private fun ProfileHeader(sourceName: String?, komgaConfigured: Boolean) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 12.dp)
-            .shadow(3.dp, RoundedCornerShape(20.dp), ambientColor = Color(0x0A101828))
-            .clip(RoundedCornerShape(20.dp))
-            .background(MaterialTheme.colorScheme.surface)
-            .padding(14.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(
-            Modifier
-                .size(48.dp)
-                .clip(RoundedCornerShape(15.dp))
-                .background(Brush.linearGradient(listOf(Color(0xFF4F46E5), Color(0xFF818CF8)))),
-            contentAlignment = Alignment.Center
-        ) {
-            Text("D", fontSize = 21.sp, fontWeight = FontWeight.Bold, color = Color.White)
-        }
-        Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f)) {
-            Text("DavPlayer", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurface)
-            Text(
-                sourceName?.let { "WebDAV · $it" } ?: "还在配置媒体源",
-                fontSize = 10.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-        Column(horizontalAlignment = Alignment.End) {
-            Box(
-                Modifier
-                    .clip(RoundedCornerShape(50))
-                    .background(
-                        if (sourceName != null) Color(0xFF16A34A).copy(alpha = 0.10f)
-                        else Color(0xFFD97706).copy(alpha = 0.10f)
-                    )
-                    .padding(horizontal = 8.dp, vertical = 3.dp)
-            ) {
-                Text(
-                    if (sourceName != null) "已连接" else "未配置",
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (sourceName != null) Color(0xFF16A34A) else Color(0xFFD97706)
-                )
-            }
-            if (komgaConfigured) {
-                Spacer(Modifier.height(4.dp))
-                Text("Komga 已连接", fontSize = 9.sp, color = MaterialTheme.colorScheme.primary)
-            }
-        }
-    }
-}
-
-/** 设置项图标盒：32dp 圆角 8 */
-@Composable
-private fun SIcon(emoji: String) {
-    Box(
-        Modifier
-            .size(32.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(davExtra().pill),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(emoji, fontSize = 15.sp)
-    }
-}
-
-@Composable
-private fun SRowDivider() {
-    HorizontalDivider(
-        color = davExtra().hairline,
-        thickness = 1.dp,
-        modifier = Modifier.padding(start = 58.dp)
-    )
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun SettingsScreen(
-    settings: Settings,
-    onChanged: () -> Unit,
-    themeMode: String,
-    onThemeChange: (String) -> Unit,
-    update: UpdateState
-) {
-    val ctx = LocalContext.current
-    var sources by remember { mutableStateOf(settings.getSources()) }
-    var activeId by remember { mutableStateOf(settings.activeSource()?.id) }
-
-    // 编辑表单状态
-    var showForm by remember { mutableStateOf(false) }
-    var editingId by remember { mutableStateOf<String?>(null) }
-    var fName by remember { mutableStateOf("") }
-    var fUrl by remember { mutableStateOf("") }
-    var fUser by remember { mutableStateOf("") }
-    var fPass by remember { mutableStateOf("") }
-    var formError by remember { mutableStateOf<String?>(null) }
-
-    fun openForm(src: DavSource?) {
-        editingId = src?.id
-        fName = src?.name ?: ""
-        fUrl = src?.url ?: ""
-        fUser = src?.user ?: ""
-        fPass = src?.pass ?: ""
-        formError = null
-        showForm = true
-    }
-
-    var lpSpeed by remember { mutableStateOf(settings.longPressSpeed) }
-    val speedOptions = listOf(1.5f, 2.0f, 2.5f, 3.0f, 4.0f)
-    val extra = davExtra()
-
-    LazyColumn(
-        Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(bottom = 32.dp)
-    ) {
-        item {
-            ProfileHeader(
-                sourceName = settings.activeSource()?.name,
-                komgaConfigured = settings.komgaUrl.isNotBlank()
-            )
-        }
-
-        // ---------- 外观主题 ----------
-        item { GroupLabel("外观 · 主题") }
-        item {
-            SettingsBlock {
-                Row(
-                    Modifier.padding(13.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    SIcon("☀️")
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text("明暗主题", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
-                        Text("默认跟随系统，可手动切换浅色 / 深色", fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-                Row(
-                    Modifier.padding(start = 13.dp, end = 13.dp, bottom = 13.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    listOf("system" to "跟随系统", "light" to "浅色", "dark" to "深色").forEach { (m, label) ->
-                        PulseChip(label, themeMode == m) { settings.themeMode = m; onThemeChange(m) }
-                    }
-                }
-            }
-        }
-
-        // ---------- WebDAV 源 ----------
-        item { GroupLabel("WEBDAV 视频源") }
-        item {
-            SettingsBlock {
-                if (sources.isEmpty() && !showForm) {
-                    Text(
-                        "还没有 WebDAV 源，点击下方「添加」创建。",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(13.dp)
-                    )
-                }
-                sources.forEachIndexed { i, s ->
-                    if (i > 0) SRowDivider()
-                    Row(
-                        Modifier.padding(horizontal = 13.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        RadioButton(
-                            selected = s.id == activeId,
-                            onClick = {
-                                settings.activeSourceId = s.id
-                                activeId = s.id
-                                onChanged()
-                            },
-                            colors = RadioButtonDefaults.colors(selectedColor = MaterialTheme.colorScheme.primary)
-                        )
-                        SIcon("🗄️")
-                        Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(s.name, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
-                            Text(
-                                s.url,
-                                fontSize = 11.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        IconButton(onClick = { openForm(s) }) {
-                            Icon(Icons.Default.Edit, "编辑", tint = extra.textMuted, modifier = Modifier.size(19.dp))
-                        }
-                        IconButton(onClick = {
-                            sources = sources.filterNot { it.id == s.id }
-                            settings.saveSources(sources)
-                            onChanged()
-                        }) {
-                            Icon(Icons.Default.Delete, "删除", tint = extra.textMuted, modifier = Modifier.size(19.dp))
-                        }
-                    }
-                }
-                if (sources.isNotEmpty()) SRowDivider()
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clickable { openForm(null) }
-                        .padding(13.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    SIcon("＋")
-                    Spacer(Modifier.width(12.dp))
-                    Text(
-                        if (showForm && editingId == null) "收起添加表单" else "添加 WebDAV 源",
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
-            }
-        }
-
-        if (showForm) {
-            item {
-                Spacer(Modifier.height(10.dp))
-                SettingsBlock {
-                    Column(
-                        Modifier.fillMaxWidth().padding(13.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            if (editingId == null) "添加 WebDAV 源" else "编辑 WebDAV 源",
-                            fontSize = 13.5.sp, fontWeight = FontWeight.Bold
-                        )
-                        OutlinedTextField(
-                            value = fName, onValueChange = { fName = it },
-                            label = { Text("名称（如：家里 NAS）") },
-                            singleLine = true, shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedTextField(
-                            value = fUrl, onValueChange = { fUrl = it },
-                            label = { Text("地址（如 http://192.168.1.10:5244/dav）") },
-                            singleLine = true, shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedTextField(
-                            value = fUser, onValueChange = { fUser = it },
-                            label = { Text("用户名（可空）") },
-                            singleLine = true, shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        OutlinedTextField(
-                            value = fPass, onValueChange = { fPass = it },
-                            label = { Text("密码（可空）") },
-                            singleLine = true, shape = RoundedCornerShape(10.dp),
-                            visualTransformation = PasswordVisualTransformation(),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        if (formError != null) {
-                            Text(formError!!, color = MaterialTheme.colorScheme.error,
-                                style = MaterialTheme.typography.bodySmall)
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(onClick = {
-                                if (fUrl.isBlank() || !(fUrl.startsWith("http://") || fUrl.startsWith("https://"))) {
-                                    formError = "请填写以 http:// 或 https:// 开头的地址"
-                                    return@Button
-                                }
-                                val src = DavSource(
-                                    id = editingId ?: java.util.UUID.randomUUID().toString(),
-                                    name = fName.ifBlank { "WebDAV" },
-                                    url = fUrl.trim(),
-                                    user = fUser.trim(),
-                                    pass = fPass
-                                )
-                                sources = sources.filterNot { it.id == src.id } + src
-                                settings.saveSources(sources)
-                                if (activeId == null || sources.size == 1) {
-                                    settings.activeSourceId = src.id
-                                    activeId = src.id
-                                }
-                                showForm = false
-                                onChanged()
-                            }, shape = RoundedCornerShape(999.dp)) { Text("保存") }
-                            OutlinedButton(onClick = { showForm = false }, shape = RoundedCornerShape(999.dp)) { Text("取消") }
-                        }
-                    }
-                }
-            }
-        }
-
-        // ---------- 视频进度 WebDAV 同步 ----------
-        item { GroupLabel("视频进度同步") }
-        item {
-            var savedSyncPath by remember { mutableStateOf(settings.videoSyncPath) }
-            var syncPath by remember { mutableStateOf(settings.videoSyncPath) }
-            var syncMsg by remember { mutableStateOf<String?>(null) }
-            val scope = rememberCoroutineScope()
-            val fmt = remember { SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()) }
-            val previewTarget = remember(syncPath, sources, activeId) {
-                resolveVideoSyncTarget(syncPath, sources, sources.firstOrNull { it.id == activeId } ?: sources.firstOrNull())
-            }
-            val enabled = savedSyncPath.isNotBlank()
-            val displayLastSync = if (VideoSyncManager.lastSyncedAt > 0L) VideoSyncManager.lastSyncedAt else settings.videoSyncLastAt
-            val displayCount = if (VideoSyncManager.lastSyncedCount >= 0) VideoSyncManager.lastSyncedCount else settings.videoSyncLastCount
-            val displaySummary = VideoSyncManager.lastSummary ?: settings.videoSyncLastSummary.takeIf { it.isNotBlank() }
-            val activeError = if (enabled) VideoSyncManager.lastError else null
-
-            val (badgeText, badgeFg, badgeBg) = when {
-                !enabled -> Triple("未开启", MaterialTheme.colorScheme.onSurfaceVariant, davExtra().pill)
-                VideoSyncManager.syncing -> Triple("同步中…", MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.primary.copy(alpha = 0.12f))
-                activeError != null -> Triple("同步失败", MaterialTheme.colorScheme.error, MaterialTheme.colorScheme.error.copy(alpha = 0.12f))
-                displayLastSync > 0L -> Triple("已同步", Color(0xFF16A34A), Color(0xFF16A34A).copy(alpha = 0.14f))
-                else -> Triple("待同步", MaterialTheme.colorScheme.primary, MaterialTheme.colorScheme.primary.copy(alpha = 0.12f))
-            }
-
-            SettingsBlock {
-                Row(Modifier.padding(13.dp), verticalAlignment = Alignment.CenterVertically) {
-                    SIcon("🔄")
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text("WebDAV 进度同步", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
-                        Text(
-                            "填写挂载路径（如 /dav/local）自动复用当前 WebDAV 源，也支持完整 URL",
-                            fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    Box(
-                        Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(badgeBg)
-                            .padding(horizontal = 8.dp, vertical = 3.dp)
-                    ) {
-                        Text(badgeText, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = badgeFg)
-                    }
-                }
-                Column(
-                    Modifier.fillMaxWidth().padding(start = 13.dp, end = 13.dp, bottom = 13.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedTextField(
-                        value = syncPath,
-                        onValueChange = { syncPath = it; syncMsg = null },
-                        label = { Text("同步目录（如 /dav/local 或完整 WebDAV 地址）") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    if (syncPath.isNotBlank()) {
-                        Text(
-                            previewTarget?.let { "目标文件：${it.fileUrl}" }
-                                ?: "请先添加至少一个 WebDAV 源，或填写完整 http(s):// 地址",
-                            fontSize = 11.sp,
-                            color = if (previewTarget != null) MaterialTheme.colorScheme.onSurfaceVariant
-                            else MaterialTheme.colorScheme.error
-                        )
-                    }
-                    if (enabled) {
-                        Text(
-                            if (displayLastSync > 0L) {
-                                buildString {
-                                    append("上次同步：").append(fmt.format(Date(displayLastSync)))
-                                    if (displayCount >= 0) append(" · 云端 ").append(displayCount).append(" 条记录")
-                                    displaySummary?.let { append(" · ").append(it) }
-                                }
-                            } else {
-                                "尚未同步，点击「保存并同步」即可建立云端进度文件"
-                            },
-                            fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    val statusMsg = syncMsg ?: activeError?.let { "✗ $it" }
-                    statusMsg?.let { msg ->
-                        Text(
-                            msg,
-                            color = if (msg.startsWith("✓")) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.error,
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            enabled = !VideoSyncManager.syncing,
-                            shape = RoundedCornerShape(999.dp),
-                            onClick = {
-                                val cleaned = syncPath.trim()
-                                settings.videoSyncPath = cleaned
-                                savedSyncPath = cleaned
-                                if (cleaned.isEmpty()) {
-                                    settings.videoSyncLastAt = 0L
-                                    settings.videoSyncLastCount = -1
-                                    settings.videoSyncLastSummary = ""
-                                    VideoSyncManager.clearStatus()
-                                    syncMsg = "✓ 已关闭同步"
-                                    return@Button
-                                }
-                                scope.launch {
-                                    syncMsg = null
-                                    val res = VideoSyncManager.syncNow(ctx, forceUploadIfMissing = true)
-                                    syncMsg = if (res.ok) res.message else "✗ ${res.message}"
-                                }
-                            }
-                        ) {
-                            Text(if (VideoSyncManager.syncing) "同步中…" else "保存并同步")
-                        }
-                        if (enabled) {
-                            OutlinedButton(
-                                enabled = !VideoSyncManager.syncing,
-                                shape = RoundedCornerShape(999.dp),
-                                onClick = {
-                                    scope.launch {
-                                        syncMsg = null
-                                        val res = VideoSyncManager.syncNow(ctx, forceUploadIfMissing = true)
-                                        syncMsg = if (res.ok) res.message else "✗ ${res.message}"
-                                    }
-                                }
-                            ) { Text("立即同步") }
-                            OutlinedButton(
-                                enabled = !VideoSyncManager.syncing,
-                                shape = RoundedCornerShape(999.dp),
-                                onClick = {
-                                    syncPath = ""
-                                    savedSyncPath = ""
-                                    settings.videoSyncPath = ""
-                                    settings.videoSyncLastAt = 0L
-                                    settings.videoSyncLastCount = -1
-                                    settings.videoSyncLastSummary = ""
-                                    VideoSyncManager.clearStatus()
-                                    syncMsg = "✓ 已关闭同步"
-                                }
-                            ) { Text("关闭") }
-                        }
-                    }
-                }
-            }
-        }
-
-        // ---------- Komga 服务器 ----------
-        item { GroupLabel("KOMGA 漫画服务器") }
-        item {
-            var kUrl by remember { mutableStateOf(settings.komgaUrl) }
-            var kUser by remember { mutableStateOf(settings.komgaUser) }
-            var kPass by remember { mutableStateOf(settings.komgaPass) }
-            var kMsg by remember { mutableStateOf<String?>(null) }
-            var testing by remember { mutableStateOf(false) }
-            val scope = rememberCoroutineScope()
-            SettingsBlock {
-                Row(Modifier.padding(13.dp), verticalAlignment = Alignment.CenterVertically) {
-                    SIcon("📚")
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text("Komga 服务器", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
-                        Text("保存后可测试连接", fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-                Column(
-                    Modifier.fillMaxWidth().padding(start = 13.dp, end = 13.dp, bottom = 13.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedTextField(
-                        value = kUrl, onValueChange = { kUrl = it },
-                        label = { Text("地址（如 http://192.168.1.10:25600）") },
-                        singleLine = true, shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = kUser, onValueChange = { kUser = it },
-                        label = { Text("邮箱") },
-                        singleLine = true, shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    OutlinedTextField(
-                        value = kPass, onValueChange = { kPass = it },
-                        label = { Text("密码") },
-                        singleLine = true, shape = RoundedCornerShape(10.dp),
-                        visualTransformation = PasswordVisualTransformation(),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    kMsg?.let { msg ->
-                        Text(
-                            msg,
-                            color = if (msg.startsWith("✓")) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.error,
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = {
-                            if (kUrl.isBlank() || !(kUrl.startsWith("http://") || kUrl.startsWith("https://"))) {
-                                kMsg = "✗ 请填写以 http:// 或 https:// 开头的地址"
-                                return@Button
-                            }
-                            settings.komgaUrl = kUrl.trim()
-                            settings.komgaUser = kUser.trim()
-                            settings.komgaPass = kPass
-                            kMsg = "✓ 已保存"
-                            onChanged()
-                        }, shape = RoundedCornerShape(999.dp)) { Text("保存") }
-                        OutlinedButton(
-                            shape = RoundedCornerShape(999.dp),
-                            enabled = !testing && kUrl.isNotBlank(),
-                            onClick = {
-                                scope.launch {
-                                    testing = true
-                                    kMsg = null
-                                    val ok = KomgaClient(kUrl, kUser, kPass).testConnection()
-                                    kMsg = if (ok) "✓ 连接成功" else "✗ 连接失败，请检查地址和账号"
-                                    testing = false
-                                }
-                            }
-                        ) { Text(if (testing) "测试中…" else "测试连接") }
-                    }
-                }
-            }
-        }
-
-        // ---------- 存储与缓存 ----------
-        item { GroupLabel("存储 · 缓存") }
-        item {
-            var cacheStats by remember { mutableStateOf(SecureImageStore.stats(ctx)) }
-            var clearMsg by remember { mutableStateOf<String?>(null) }
-            var showLog by remember { mutableStateOf(false) }
-            SettingsBlock {
-                Row(Modifier.padding(13.dp), verticalAlignment = Alignment.CenterVertically) {
-                    SIcon("📦")
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text("加密图片缓存", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
-                        Text(
-                            "${cacheStats.first} 个文件 · ${formatSize(cacheStats.second)} · AES-256-GCM 加密",
-                            fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-                Column(Modifier.padding(start = 13.dp, end = 13.dp, bottom = 13.dp)) {
-                    clearMsg?.let {
-                        Text(it, style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary)
-                        Spacer(Modifier.height(6.dp))
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(shape = RoundedCornerShape(999.dp), onClick = {
-                            val n = SecureImageStore.clear(ctx)
-                            AppLog.log("CACHE", "手动清空图片缓存（$n 个文件）")
-                            cacheStats = SecureImageStore.stats(ctx)
-                            clearMsg = "✓ 已清空 $n 个文件"
-                        }) { Text("清空图片缓存") }
-                        OutlinedButton(shape = RoundedCornerShape(999.dp), onClick = { showLog = true }) { Text("查看日志") }
-                    }
-                }
-            }
-            if (showLog) LogViewerDialog(onDismiss = { showLog = false })
-        }
-
-        // ---------- 播放 ----------
-        item { GroupLabel("播放 · 解码") }
-        item {
-            SettingsBlock {
-                Row(Modifier.padding(13.dp), verticalAlignment = Alignment.CenterVertically) {
-                    SIcon("⚡")
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text("长按倍速：${"%.1f".format(lpSpeed)}x", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
-                        Text("长按屏幕临时加速，松开恢复", fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-                Row(
-                    Modifier.padding(start = 13.dp, end = 13.dp, bottom = 13.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    speedOptions.forEach { s ->
-                        PulseChip("${"%.1f".format(s)}x", lpSpeed == s) {
-                            lpSpeed = s; settings.longPressSpeed = s
-                        }
-                    }
-                }
-                SRowDivider()
-                var decodeMode by remember { mutableStateOf(settings.decodeMode) }
-                Row(Modifier.padding(13.dp), verticalAlignment = Alignment.CenterVertically) {
-                    SIcon("🎞️")
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text("解码方式", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
-                        Text(
-                            "SW 优先系统软解（10bit 自动切换 FFmpeg 软解）；HW copy/ HW+ 使用 MediaCodec。播放器内也可以随时切换",
-                            fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-                Row(
-                    Modifier.padding(start = 13.dp, end = 13.dp, bottom = 13.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    VideoDecodeMode.entries.forEach { mode ->
-                        PulseChip(mode.label, decodeMode == mode.storage) {
-                            decodeMode = mode.storage
-                            settings.decodeMode = mode.storage
-                        }
-                    }
-                }
-            }
-        }
-
-        // ---------- 隐私 ----------
-        item { GroupLabel("隐私") }
-        item {
-            var privateMode by remember { mutableStateOf(settings.privacyMode) }
-            var showPinDialog by remember { mutableStateOf(false) }
-            SettingsBlock {
-                Row(Modifier.padding(13.dp), verticalAlignment = Alignment.CenterVertically) {
-                    SIcon("🔒")
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text("隐私模式", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
-                        Text(
-                            "启动时显示计算器，输入隐私暗码后按 = 进入应用；退到后台会重新上锁",
-                            fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Switch(
-                        checked = privateMode,
-                        onCheckedChange = { checked ->
-                            if (!checked) {
-                                privateMode = false
-                                settings.privacyMode = false
-                            } else if (settings.hasPrivacyPin()) {
-                                privateMode = true
-                                settings.privacyMode = true
-                            } else {
-                                // 首次开启必须先配置暗码，不再使用内置默认值
-                                showPinDialog = true
-                            }
-                        },
-                        colors = SwitchDefaults.colors(
-                            checkedTrackColor = MaterialTheme.colorScheme.primary
-                        )
-                    )
-                }
-                Row(
-                    Modifier.fillMaxWidth().padding(start = 13.dp, end = 13.dp, bottom = 12.dp),
-                    horizontalArrangement = Arrangement.End
-                ) {
-                    TextButton(onClick = { showPinDialog = true }) {
-                        Text(if (settings.hasPrivacyPin()) "修改暗码" else "设置暗码", fontSize = 12.sp)
-                    }
-                }
-            }
-            if (showPinDialog) {
-                PrivacyPinDialog(
-                    onDismiss = { showPinDialog = false },
-                    onSave = { pin ->
-                        if (settings.setPrivacyPin(pin)) {
-                            privateMode = true
-                            settings.privacyMode = true
-                            showPinDialog = false
-                        }
-                    }
-                )
-            }
-        }
-
-        // ---------- 关于 · 更新 ----------
-        item { GroupLabel("关于 · 更新") }
-        item {
-            val scope = rememberCoroutineScope()
-            val version = remember { Updater.currentVersion(ctx) }
-            val hint = when {
-                update.checking -> "正在检查…"
-                update.info != null -> "发现新版本 ${update.info?.tag}"
-                update.error != null -> update.error!!
-                update.message != null -> update.message!!
-                else -> "从 GitHub Releases 检查并下载新版本"
-            }
-            SettingsBlock {
-                Row(Modifier.padding(13.dp), verticalAlignment = Alignment.CenterVertically) {
-                    SIcon("🚀")
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text("DavPlayer v$version", fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
-                        Text(
-                            hint,
-                            fontSize = 11.sp,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            color = if (update.info != null) MaterialTheme.colorScheme.primary
-                            else if (update.error != null) MaterialTheme.colorScheme.error
-                            else MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    TextButton(
-                        enabled = !update.checking,
-                        onClick = { scope.launch { update.check(ctx) } }
-                    ) { Text(if (update.checking) "检查中" else "检查更新") }
-                }
-            }
-        }
-    }
-}
+// ==================== 设置（已拆至 SettingsUi.kt） ====================
 
 /** 日志查看器：实时刷新显示最近的请求与缓存日志 */
 @Composable

@@ -33,22 +33,22 @@ object DavTheme {
     val ThumbPlaceholder = Color(0xFF1E1E24)
 
     val DarkColors = darkColorScheme(
-        primary = Color(0xFFA5B4FC),
-        onPrimary = Color(0xFF11162A),
-        primaryContainer = Color(0xFF2B3260),
+        primary = Color(0xFF818CF8),
+        onPrimary = Color(0xFF0B0E14),
+        primaryContainer = Color(0xFF272E59),
         onPrimaryContainer = Color(0xFFE0E7FF),
-        secondary = Color(0xFFA6ADBB),
-        onSecondary = Color(0xFF11151D),
-        background = Color(0xFF0E1116),
-        onBackground = Color(0xFFF2F3F5),
-        surface = Color(0xFF0E1116),
-        onSurface = Color(0xFFF2F3F5),
-        surfaceVariant = Color(0xFF171B23),
-        onSurfaceVariant = Color(0xFFA6ADBB),
-        outline = Color(0x1FFFFFFF),
+        secondary = Color(0xFFA0AABB),
+        onSecondary = Color(0xFF0E121A),
+        background = Color(0xFF0B0E14),
+        onBackground = Color(0xFFECEFF4),
+        surface = Color(0xFF141923),
+        onSurface = Color(0xFFECEFF4),
+        surfaceVariant = Color(0xFF1B2230),
+        onSurfaceVariant = Color(0xFFA0AABB),
+        outline = Color(0x29FFFFFF),
         outlineVariant = Color(0x14FFFFFF),
-        surfaceContainer = Color(0xFF1B2029),
-        surfaceContainerHigh = Color(0xFF252B36)
+        surfaceContainer = Color(0xFF1B2230),
+        surfaceContainerHigh = Color(0xFF232C3D)
     )
 
     val LightColors = lightColorScheme(
@@ -56,22 +56,22 @@ object DavTheme {
         onPrimary = Color(0xFFFFFFFF),
         primaryContainer = IndigoSoft,
         onPrimaryContainer = Color(0xFF1E1B4B),
-        secondary = Color(0xFF4E5969),
+        secondary = Color(0xFF4B5563),
         onSecondary = Color(0xFFFFFFFF),
-        background = Color(0xFFF7F8FA),
-        onBackground = Color(0xFF1D2129),
+        background = Color(0xFFF4F6FA),
+        onBackground = Color(0xFF111827),
         surface = Color(0xFFFFFFFF),
-        onSurface = Color(0xFF1D2129),
-        surfaceVariant = Color(0xFFFFFFFF),
-        onSurfaceVariant = Color(0xFF4E5969),
-        outline = Color(0x0F000000),
-        outlineVariant = Color(0x0F000000),
-        surfaceContainer = Color(0xFFF0F2F5),
-        surfaceContainerHigh = Color(0xFFEAECEF)
+        onSurface = Color(0xFF111827),
+        surfaceVariant = Color(0xFFEDF1F6),
+        onSurfaceVariant = Color(0xFF4B5563),
+        outline = Color(0x240F172A),
+        outlineVariant = Color(0x160F172A),
+        surfaceContainer = Color(0xFFEDF1F6),
+        surfaceContainerHigh = Color(0xFFE3E8F0)
     )
 }
 
-/** Material3 色板之外的扩展令牌（胶囊底色 / 细描边 / 弱化文字 / 反色胶囊） */
+/** Material3 色板之外的扩展令牌（胶囊底色 / 细描边 / 弱化文字 / 光学玻璃 / 流光占位） */
 data class DavExtraColors(
     val pill: Color,
     val pillHover: Color,
@@ -79,40 +79,54 @@ data class DavExtraColors(
     val textMuted: Color,
     val pillActiveBg: Color,
     val pillActiveText: Color,
-    val glass: Color
+    val glass: Color,
+    val glassSurface: Color = glass,
+    val glassFallback: Color = glass,
+    val glassBorderStart: Color = hairline,
+    val glassBorderEnd: Color = hairline,
+    val glassInnerSheen: Color = Color.Transparent,
+    val shimmerBase: Color = pill,
+    val shimmerHighlight: Color = pillHover,
+    val isDark: Boolean = false
 )
 
-val LocalDavExtra = staticCompositionLocalOf {
-    DavExtraColors(
-        pill = Color(0xFF252B36),
-        pillHover = Color(0xFF303746),
-        hairline = Color(0x14FFFFFF),
-        textMuted = Color(0xFF8B93A1),
-        pillActiveBg = Color(0xFFA5B4FC),
-        pillActiveText = Color(0xFF11162A),
-        glass = Color(0xE60E1116)
-    )
-}
-
 val DavExtraDark = DavExtraColors(
-    pill = Color(0xFF252B36),
-    pillHover = Color(0xFF303746),
+    pill = Color(0xFF1B2230),
+    pillHover = Color(0xFF232C3D),
     hairline = Color(0x14FFFFFF),
-    textMuted = Color(0xFF8B93A1),
-    pillActiveBg = Color(0xFFA5B4FC),
-    pillActiveText = Color(0xFF11162A),
-    glass = Color(0xE60E1116)
+    textMuted = Color(0xFF7D889B),
+    pillActiveBg = Color(0xFF818CF8),
+    pillActiveText = Color(0xFF0B0E14),
+    glass = Color(0xE60B0E14),
+    glassSurface = Color(0xCC121722),
+    glassFallback = Color(0xEA121722),
+    glassBorderStart = Color(0x38FFFFFF),
+    glassBorderEnd = Color(0x0AFFFFFF),
+    glassInnerSheen = Color(0x1AFFFFFF),
+    shimmerBase = Color(0xFF171D28),
+    shimmerHighlight = Color(0xFF253044),
+    isDark = true
 )
 
 val DavExtraLight = DavExtraColors(
-    pill = Color(0xFFF0F2F5),
-    pillHover = Color(0xFFE5E8EE),
-    hairline = Color(0x0F000000),
-    textMuted = Color(0xFF86909C),
+    pill = Color(0xFFEDF1F6),
+    pillHover = Color(0xFFE3E8F0),
+    hairline = Color(0x160F172A),
+    textMuted = Color(0xFF64748B),
     pillActiveBg = Color(0xFF4F46E5),
     pillActiveText = Color(0xFFFFFFFF),
-    glass = Color(0xF2FFFFFF)
+    glass = Color(0xF2FFFFFF),
+    glassSurface = Color(0xD9FFFFFF),
+    glassFallback = Color(0xF2FFFFFF),
+    glassBorderStart = Color(0xCCFFFFFF),
+    glassBorderEnd = Color(0x1A0F172A),
+    glassInnerSheen = Color(0x99FFFFFF),
+    shimmerBase = Color(0xFFE7ECF3),
+    shimmerHighlight = Color(0xFFF7F9FC),
+    isDark = false
 )
+
+val LocalDavExtra = staticCompositionLocalOf { DavExtraDark }
 
 /** 一次性提供 MaterialTheme 色板 + 扩展令牌 */
 @Composable

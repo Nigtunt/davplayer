@@ -1,8 +1,11 @@
 package com.davplayer.app
 
+import android.app.Activity
+import android.content.Context
 import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.graphics.SurfaceTexture
+import android.media.AudioManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -17,14 +20,22 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,10 +43,12 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -46,6 +59,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
@@ -54,6 +69,8 @@ import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Subtitles
+import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -81,14 +98,19 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -185,6 +207,10 @@ class VideoDetailActivity : ComponentActivity() {
     private val subtitleHref = mutableStateOf<String?>(null)
     private val subtitleName = mutableStateOf<String?>(null)
     private val playbackError = mutableStateOf<String?>(null)
+    private val videoBitrateBps = mutableIntStateOf(0)
+    private val videoResolutionText = mutableStateOf<String?>(null)
+    private val subtitleStyleState = mutableStateOf(SubtitleStyleConfig())
+    private val longPressSpeedState = mutableFloatStateOf(2.0f)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -199,6 +225,8 @@ class VideoDetailActivity : ComponentActivity() {
         val size = intent.getLongExtra(EXTRA_SIZE, 0L)
         val lastModified = intent.getLongExtra(EXTRA_LAST_MODIFIED, 0L)
         val settings = Settings(this)
+        subtitleStyleState.value = SubtitleStyleConfig.fromSettings(settings)
+        longPressSpeedState.floatValue = settings.longPressSpeed
         val source = settings.activeSource()
         val unsupported = isUnsupportedVideo(title.ifBlank { href })
 
@@ -234,7 +262,16 @@ class VideoDetailActivity : ComponentActivity() {
                     subtitleName = subtitleName.value,
                     subtitleSize = subtitleSize,
                     player = player,
-                    longPressSpeed = settings.longPressSpeed,
+                    longPressSpeed = longPressSpeedState.floatValue,
+                    subtitleStyle = subtitleStyleState.value,
+                    onSubtitleStyleChange = { updated ->
+                        subtitleStyleState.value = updated
+                        updated.saveTo(settings)
+                    },
+                    onLongPressSpeedChange = { updated ->
+                        longPressSpeedState.floatValue = updated
+                        settings.longPressSpeed = updated
+                    },
                     error = when {
                         source == null -> "没有可用的 WebDAV 源"
                         unsupported -> unsupportedMessage(title.ifBlank { href })
@@ -248,6 +285,8 @@ class VideoDetailActivity : ComponentActivity() {
                     switching = switching.value,
                     decodeMode = decodeMode.value,
                     currentSpeed = currentSpeed,
+                    videoBitrateBps = videoBitrateBps.intValue,
+                    videoResolutionText = videoResolutionText.value,
                     onSwitchDecodeMode = { switchDecodeMode(it) },
                     onSpeedChanged = { currentSpeed = it },
                     onSurfaceReady = { onPlayerSurfaceReady() },
@@ -468,6 +507,10 @@ class VideoDetailActivity : ComponentActivity() {
                             format: Format,
                             decoderReuseEvaluation: DecoderReuseEvaluation?
                         ) {
+                            videoBitrateBps.intValue = format.bitrate
+                            if (format.width > 0 && format.height > 0) {
+                                videoResolutionText.value = "${format.width}×${format.height}"
+                            }
                             AppLog.log(
                                 "VIDEO",
                                 "codec=${format.codecs ?: "-"} ${format.width}x${format.height} " +
@@ -1064,6 +1107,9 @@ private fun VideoDetailScreen(
     subtitleSize: Long,
     player: ExoPlayer?,
     longPressSpeed: Float,
+    subtitleStyle: SubtitleStyleConfig,
+    onSubtitleStyleChange: (SubtitleStyleConfig) -> Unit,
+    onLongPressSpeedChange: (Float) -> Unit,
     error: String?,
     client: WebDavClient?,
     embedded: List<Tracks.Group>,
@@ -1072,6 +1118,8 @@ private fun VideoDetailScreen(
     switching: Boolean,
     decodeMode: VideoDecodeMode,
     currentSpeed: Float,
+    videoBitrateBps: Int,
+    videoResolutionText: String?,
     onSwitchDecodeMode: (VideoDecodeMode) -> Unit,
     onSpeedChanged: (Float) -> Unit,
     onSurfaceReady: () -> Unit,
@@ -1083,6 +1131,8 @@ private fun VideoDetailScreen(
     onDisableSubtitles: () -> Unit
 ) {
     var showSubtitlePicker by remember { mutableStateOf(false) }
+    var panelVisible by remember { mutableStateOf(false) }
+    var panelTab by remember { mutableStateOf(PlayerPanelTab.SUBTITLE) }
     val meta = parseVideoMeta(title)
     val ctx = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -1104,7 +1154,9 @@ private fun VideoDetailScreen(
     }
 
     if (fullscreen) {
-        BackHandler { onBack() }
+        BackHandler {
+            if (panelVisible) panelVisible = false else onBack()
+        }
         Box(Modifier.fillMaxSize().background(Color.Black)) {
             if (player != null && error == null) {
                 InlineVideoPlayer(
@@ -1116,8 +1168,13 @@ private fun VideoDetailScreen(
                     switching = switching,
                     decodeMode = decodeMode,
                     initialSpeed = currentSpeed,
+                    subtitleStyle = subtitleStyle,
                     onSwitchDecodeMode = onSwitchDecodeMode,
                     onSpeedChanged = onSpeedChanged,
+                    onOpenPanel = { tab ->
+                        panelTab = tab
+                        panelVisible = true
+                    },
                     onSurfaceReady = onSurfaceReady,
                     onBack = onBack,
                     onToggleFullscreen = onToggleFullscreen,
@@ -1153,8 +1210,13 @@ private fun VideoDetailScreen(
                     switching = switching,
                     decodeMode = decodeMode,
                     initialSpeed = currentSpeed,
+                    subtitleStyle = subtitleStyle,
                     onSwitchDecodeMode = onSwitchDecodeMode,
                     onSpeedChanged = onSpeedChanged,
+                    onOpenPanel = { tab ->
+                        panelTab = tab
+                        panelVisible = true
+                    },
                     onSurfaceReady = onSurfaceReady,
                     onBack = onBack,
                     onToggleFullscreen = onToggleFullscreen,
@@ -1209,27 +1271,22 @@ private fun VideoDetailScreen(
                 Text(
                     buildString {
                         append(if (size > 0) formatSize(size) else "视频")
+                        formatBitrate(videoBitrateBps)?.let { append(" · $it") }
                         formatDavModified(lastModified)?.let { append(" · $it") }
                     },
-                    fontSize = 11.sp,
-                    color = davExtra().textMuted
+                    style = tnumStyle(fontSize = 11.sp, color = davExtra().textMuted)
                 )
                 Spacer(Modifier.height(9.dp))
 
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     meta.labels.forEach { label ->
-                        Surface(
-                            color = MaterialTheme.colorScheme.primaryContainer,
-                            shape = RoundedCornerShape(5.dp)
-                        ) {
-                            Text(
-                                label,
-                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                                color = MaterialTheme.colorScheme.primary,
-                                fontSize = 9.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
+                        VideoSpecBadge(label = label)
+                    }
+                    videoResolutionText?.let { res ->
+                        if (meta.resolution == null) VideoSpecBadge(label = res)
+                    }
+                    formatBitrate(videoBitrateBps)?.let { br ->
+                        VideoSpecBadge(label = br)
                     }
                 }
 
@@ -1242,6 +1299,12 @@ private fun VideoDetailScreen(
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.weight(1f)
                         )
+                        TextButton(onClick = {
+                            panelTab = PlayerPanelTab.SUBTITLE
+                            panelVisible = true
+                        }) {
+                            Text("调整样式", fontSize = 11.sp)
+                        }
                         TextButton(onClick = { showSubtitlePicker = true }) {
                             Text("选择字幕", fontSize = 11.sp)
                         }
@@ -1349,12 +1412,42 @@ private fun VideoDetailScreen(
                     Spacer(Modifier.height(6.dp))
                     DetailLine("类型", "视频")
                     DetailLine("大小", if (size > 0) formatSize(size) else "未知")
+                    videoResolutionText?.let { DetailLine("分辨率", it) }
+                    formatBitrate(videoBitrateBps)?.let { DetailLine("码率", it) }
                     formatDavModified(lastModified)?.let { DetailLine("修改时间", it) }
                     DetailLine("路径", prettyDavPath(href))
                 }
                 Spacer(Modifier.height(24.dp))
             }
         }
+    }
+
+    if (player != null && error == null) {
+        PlayerControlPanel(
+            visible = panelVisible,
+            fullscreen = fullscreen,
+            activeTab = panelTab,
+            onTabChange = { panelTab = it },
+            currentSpeed = currentSpeed,
+            longPressSpeed = longPressSpeed,
+            onSpeedChange = { newSpeed ->
+                player.setPlaybackSpeed(newSpeed)
+                onSpeedChanged(newSpeed)
+            },
+            onLongPressSpeedChange = onLongPressSpeedChange,
+            embedded = embedded,
+            externalSubName = if (subtitleHref != null) subtitleName else null,
+            subtitlesEnabled = subtitlesEnabled,
+            subtitleStyle = subtitleStyle,
+            onSubtitleStyleChange = onSubtitleStyleChange,
+            onSelectEmbedded = onSelectEmbedded,
+            onDisableSubtitles = onDisableSubtitles,
+            onOpenExternalPicker = {
+                panelVisible = false
+                showSubtitlePicker = true
+            },
+            onDismiss = { panelVisible = false }
+        )
     }
 
     if (showSubtitlePicker && client != null) {
@@ -1391,8 +1484,10 @@ private fun InlineVideoPlayer(
     switching: Boolean,
     decodeMode: VideoDecodeMode,
     initialSpeed: Float,
+    subtitleStyle: SubtitleStyleConfig,
     onSwitchDecodeMode: (VideoDecodeMode) -> Unit,
     onSpeedChanged: (Float) -> Unit,
+    onOpenPanel: (PlayerPanelTab) -> Unit,
     onSurfaceReady: () -> Unit,
     onBack: () -> Unit,
     onToggleFullscreen: () -> Unit,
@@ -1402,17 +1497,29 @@ private fun InlineVideoPlayer(
     modifier: Modifier = Modifier
 ) {
     var playing by remember { mutableStateOf(player.isPlaying) }
+    var buffering by remember(player) { mutableStateOf(player.playbackState == Player.STATE_BUFFERING) }
+    var showBufferingPill by remember(player) { mutableStateOf(false) }
     var videoSurface by remember { mutableStateOf<View?>(null) }
     var position by remember(player) { mutableLongStateOf(player.currentPosition.coerceAtLeast(0)) }
+    var bufferedPosition by remember(player) { mutableLongStateOf(player.bufferedPosition.coerceAtLeast(0)) }
     var duration by remember(player) { mutableLongStateOf(player.duration.coerceAtLeast(0)) }
     var seekFraction by remember { mutableStateOf<Float?>(null) }
+    var seekStartMs by remember { mutableLongStateOf(0L) }
     var seekPreview by remember { mutableStateOf<Long?>(null) }
+    var hudBrightness by remember { mutableStateOf<Float?>(null) }
+    var hudVolume by remember { mutableStateOf<Float?>(null) }
+    var seekBarWidthPx by remember { mutableIntStateOf(1) }
     var speed by remember(player) { mutableFloatStateOf(initialSpeed) }
     var boosting by remember { mutableStateOf(false) }
     var controlsVisible by remember { mutableStateOf(true) }
     var interactTick by remember { mutableIntStateOf(0) }
     var menuOpen by remember { mutableStateOf(false) }
     var decodeMenuOpen by remember { mutableStateOf(false) }
+    val ctx = LocalContext.current
+    val activity = ctx as? Activity
+    val audioManager = remember { ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
+    val density = LocalDensity.current
+    val haptics = rememberDavHaptics()
     val latestSpeed by rememberUpdatedState(speed)
     val latestLongPressSpeed by rememberUpdatedState(longPressSpeed)
     val latestDuration by rememberUpdatedState(duration)
@@ -1425,12 +1532,14 @@ private fun InlineVideoPlayer(
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
+                buffering = playbackState == Player.STATE_BUFFERING
                 val d = player.duration
                 if (d > 0L) duration = d
             }
 
             override fun onPlayerError(error: PlaybackException) {
                 playing = false
+                buffering = false
             }
         }
         player.addListener(listener)
@@ -1442,9 +1551,23 @@ private fun InlineVideoPlayer(
             if (seekFraction == null && seekPreview == null) {
                 position = player.currentPosition.coerceAtLeast(0)
             }
+            bufferedPosition = player.bufferedPosition.coerceAtLeast(0)
             val d = player.duration
             if (d > 0L) duration = d
             delay(500)
+        }
+    }
+
+    LaunchedEffect(initialSpeed) {
+        speed = initialSpeed
+    }
+
+    LaunchedEffect(buffering) {
+        if (buffering) {
+            delay(300)
+            showBufferingPill = true
+        } else {
+            showBufferingPill = false
         }
     }
 
@@ -1475,7 +1598,7 @@ private fun InlineVideoPlayer(
                         this.player = player
                         useController = false
                         resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                        setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
+                        setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
                         setKeepContentOnPlayerReset(true)
                         setBackgroundColor(android.graphics.Color.BLACK)
                         isClickable = false
@@ -1487,17 +1610,14 @@ private fun InlineVideoPlayer(
                             setZOrderOnTop(false)
                             setZOrderMediaOverlay(false)
                         }
-                        subtitleView?.apply {
-                            setApplyEmbeddedStyles(true)
-                            setApplyEmbeddedFontSizes(true)
-                            setStyle(CaptionStyleCompat.DEFAULT)
-                        }
+                        subtitleStyle.applyTo(subtitleView)
                     }
                 },
                 update = { view ->
                     if (view.player !== player) {
                         view.player = player
                     }
+                    subtitleStyle.applyTo(view.subtitleView)
                     videoSurface = view.getVideoSurfaceView() as? View
                     onSurfaceReady()
                 },
@@ -1505,16 +1625,21 @@ private fun InlineVideoPlayer(
             )
         }
 
-        // 空白区域手势：单击显隐控制层，双击全屏，长按临时倍速，横滑调进度。
+        // 空白区域手势：单击显隐控制层，双击全屏，长按临时倍速，横滑调进度，左/右竖滑亮度与音量。
         // 必须盖在 SurfaceView 上方，否则切到 surface_view 后手势会被原生视图吃掉。
+        val edgeGuardPx = with(density) { 24.dp.toPx() }
         Box(
             Modifier
                 .fillMaxSize()
                 .pointerInput(player) {
                     detectTapGestures(
                         onTap = { controlsVisible = !controlsVisible },
-                        onDoubleTap = { latestOnToggleFullscreen() },
+                        onDoubleTap = {
+                            haptics.confirm()
+                            latestOnToggleFullscreen()
+                        },
                         onLongPress = {
+                            haptics.heavy()
                             boosting = true
                             player.setPlaybackSpeed(latestLongPressSpeed)
                         },
@@ -1532,18 +1657,26 @@ private fun InlineVideoPlayer(
                 }
                 .pointerInput(player) {
                     var target = 0L
+                    var lastDetent = -1L
                     detectHorizontalDragGestures(
                         onDragStart = {
                             target = player.currentPosition.coerceAtLeast(0)
+                            lastDetent = target / 5_000L
                             seekPreview = target
+                            haptics.confirm()
                         },
                         onHorizontalDrag = { change, dragAmount ->
                             change.consume()
                             val dur = latestDuration.takeIf { it > 0L } ?: player.duration
                             if (dur > 0) {
-                                target = (target + dragAmount / size.width * 120_000).toLong()
+                                target = (target + dragAmount / size.width.coerceAtLeast(1) * 120_000).toLong()
                                     .coerceIn(0, dur)
                                 seekPreview = target
+                                val detent = target / 5_000L
+                                if (detent != lastDetent) {
+                                    lastDetent = detent
+                                    haptics.tick()
+                                }
                             }
                         },
                         onDragEnd = {
@@ -1556,57 +1689,232 @@ private fun InlineVideoPlayer(
                         onDragCancel = { seekPreview = null }
                     )
                 }
+                .pointerInput(Unit) {
+                    var activeSide = 0 // -1 left(brightness), 1 right(volume), 0 ignored
+                    var value = 0f
+                    var lastStep = -1
+                    detectVerticalDragGestures(
+                        onDragStart = { offset ->
+                            val w = size.width.coerceAtLeast(1)
+                            if (offset.x < edgeGuardPx || offset.x > w - edgeGuardPx) {
+                                activeSide = 0
+                                return@detectVerticalDragGestures
+                            }
+                            val frac = offset.x / w
+                            activeSide = when {
+                                frac < 0.35f -> -1
+                                frac > 0.65f -> 1
+                                else -> 0
+                            }
+                            value = if (activeSide == -1) {
+                                (activity?.window?.attributes?.screenBrightness ?: 0.5f)
+                                    .let { if (it < 0f) 0.5f else it }
+                                    .coerceIn(0.05f, 1f)
+                            } else if (activeSide == 1) {
+                                val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                                audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / max
+                            } else 0f
+                            lastStep = (value * 10f).roundToInt()
+                        },
+                        onVerticalDrag = { change, dragAmount ->
+                            if (activeSide == 0) return@detectVerticalDragGestures
+                            change.consume()
+                            val delta = -dragAmount / (size.height.coerceAtLeast(1) * 0.72f)
+                            value = (value + delta).coerceIn(0f, 1f)
+                            val step = (value * 10f).roundToInt()
+                            if (step != lastStep) {
+                                lastStep = step
+                                haptics.tick()
+                            }
+                            if (activeSide == -1) {
+                                val b = value.coerceAtLeast(0.05f)
+                                activity?.window?.attributes = activity?.window?.attributes?.apply {
+                                    screenBrightness = b
+                                }
+                                hudBrightness = b
+                            } else {
+                                val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                                audioManager.setStreamVolume(
+                                    AudioManager.STREAM_MUSIC,
+                                    (value * max).roundToInt().coerceIn(0, max),
+                                    0
+                                )
+                                hudVolume = value
+                            }
+                        },
+                        onDragEnd = {
+                            hudBrightness = null
+                            hudVolume = null
+                        },
+                        onDragCancel = {
+                            hudBrightness = null
+                            hudVolume = null
+                        }
+                    )
+                }
         )
 
-        if (boosting) {
-            Surface(
-                modifier = Modifier.align(Alignment.TopCenter).padding(top = 48.dp),
-                color = Color.Black.copy(alpha = 0.62f),
-                shape = RoundedCornerShape(999.dp)
+        // 高可见度底部流光缓冲指示条 + 延迟缓冲毛玻璃胶囊（替代 Media3 灰转圈）
+        if (buffering) {
+            PlayerBufferShimmerBar(
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .zIndex(3f)
+            )
+        }
+        AnimatedVisibility(
+            visible = showBufferingPill && seekPreview == null && hudBrightness == null && hudVolume == null,
+            enter = fadeIn(tween(180)) + scaleIn(MotionTokens.SnappyFloatSpec, initialScale = 0.92f),
+            exit = fadeOut(tween(140)),
+            modifier = Modifier
+                .align(Alignment.Center)
+                .padding(top = if (controlsVisible) 104.dp else 0.dp)
+                .zIndex(3f)
+        ) {
+            PlayerBufferingPill()
+        }
+
+        AnimatedVisibility(
+            visible = boosting,
+            enter = fadeIn(tween(MotionTokens.FadeInMs)) + scaleIn(MotionTokens.SnappyFloatSpec, initialScale = 0.9f),
+            exit = fadeOut(tween(MotionTokens.FadeOutMs)),
+            modifier = Modifier.align(Alignment.TopCenter).padding(top = 48.dp)
+        ) {
+            GlassSurface(
+                shape = CircleShape,
+                style = GlassStyle.CONTROL_OVERLAY,
+                dark = true
             ) {
-                Text(
-                    "⚡ ${"%.1f".format(longPressSpeed)}x 播放中",
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
-                    color = Color.White,
-                    fontSize = 11.sp
-                )
+                Row(
+                    Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Icon(
+                        Icons.Rounded.Bolt,
+                        contentDescription = null,
+                        tint = DavTheme.AccentOrange,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Text(
+                        "${"%.1f".format(longPressSpeed)}x 倍速播放中",
+                        style = tnumStyle(
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White
+                        )
+                    )
+                }
+            }
+        }
+
+        val activeHudValue = hudBrightness ?: hudVolume
+        AnimatedVisibility(
+            visible = activeHudValue != null,
+            enter = fadeIn(tween(120)) + scaleIn(MotionTokens.SnappyFloatSpec, initialScale = 0.92f),
+            exit = fadeOut(tween(160)),
+            modifier = Modifier.align(Alignment.Center)
+        ) {
+            val isBright = hudBrightness != null
+            val frac = (activeHudValue ?: 0f).coerceIn(0f, 1f)
+            GlassSurface(
+                shape = RoundedCornerShape(14.dp),
+                style = GlassStyle.CONTROL_OVERLAY,
+                dark = true
+            ) {
+                Row(
+                    Modifier
+                        .padding(horizontal = 15.dp, vertical = 11.dp)
+                        .width(156.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = when {
+                            isBright -> Icons.Rounded.LightMode
+                            frac <= 0.001f -> Icons.AutoMirrored.Rounded.VolumeOff
+                            else -> Icons.AutoMirrored.Rounded.VolumeUp
+                        },
+                        contentDescription = if (isBright) "亮度" else "音量",
+                        tint = if (isBright) Color(0xFFFCD34D) else Color(0xFFA5B4FC),
+                        modifier = Modifier.size(19.dp)
+                    )
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .height(4.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.22f))
+                    ) {
+                        Box(
+                            Modifier
+                                .fillMaxWidth(frac)
+                                .fillMaxHeight()
+                                .clip(CircleShape)
+                                .background(if (isBright) Color(0xFFFCD34D) else Color(0xFFA5B4FC))
+                        )
+                    }
+                    Text(
+                        "${(frac * 100).roundToInt()}%",
+                        style = tnumStyle(
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White
+                        ),
+                        modifier = Modifier.width(32.dp)
+                    )
+                }
             }
         }
 
         seekPreview?.let { target ->
-            Surface(
+            GlassSurface(
                 modifier = Modifier.align(Alignment.Center),
-                color = Color.Black.copy(alpha = 0.82f),
-                shape = RoundedCornerShape(8.dp)
+                shape = RoundedCornerShape(10.dp),
+                style = GlassStyle.CONTROL_OVERLAY,
+                dark = true
             ) {
                 Text(
                     "${formatMs(target)} / ${formatMs(duration)}",
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                    color = Color.White,
-                    fontSize = 12.sp
+                    style = tnumStyle(
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White
+                    )
                 )
             }
         }
 
-        if (switching) {
-            Surface(
-                modifier = Modifier.align(Alignment.TopCenter).padding(top = 48.dp),
-                color = Color.Black.copy(alpha = 0.72f),
-                shape = RoundedCornerShape(999.dp)
+        AnimatedVisibility(
+            visible = switching,
+            enter = fadeIn(tween(MotionTokens.FadeInMs)),
+            exit = fadeOut(tween(MotionTokens.FadeOutMs)),
+            modifier = Modifier.align(Alignment.TopCenter).padding(top = 48.dp)
+        ) {
+            GlassSurface(
+                shape = CircleShape,
+                style = GlassStyle.CONTROL_OVERLAY,
+                dark = true
             ) {
                 Text(
                     "切换解码中…",
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
-                    color = Color.White,
-                    fontSize = 11.sp
+                    style = tnumStyle(
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = Color.White
+                    )
                 )
             }
         }
 
         AnimatedVisibility(
             visible = controlsVisible,
-            enter = fadeIn(),
-            exit = fadeOut(),
+            enter = fadeIn(tween(MotionTokens.FadeInMs)) +
+                slideInVertically(MotionTokens.ResponsiveIntOffsetSpec) { -it / 3 },
+            exit = fadeOut(tween(MotionTokens.FadeOutMs)) +
+                slideOutVertically(MotionTokens.ResponsiveIntOffsetSpec) { -it / 3 },
             modifier = Modifier.align(Alignment.TopCenter)
         ) {
         Row(
@@ -1614,7 +1922,9 @@ private fun InlineVideoPlayer(
                 .fillMaxWidth()
                 .background(
                     Brush.verticalGradient(
-                        listOf(Color.Black.copy(alpha = 0.72f), Color.Transparent)
+                        0f to Color(0xCC07090E),
+                        0.6f to Color(0x5A07090E),
+                        1f to Color.Transparent
                     )
                 )
                 .padding(horizontal = 4.dp, vertical = 4.dp),
@@ -1633,18 +1943,17 @@ private fun InlineVideoPlayer(
                 modifier = Modifier.weight(1f)
             )
             quality?.let {
-                Surface(
-                    color = Color.White.copy(alpha = 0.18f),
-                    shape = RoundedCornerShape(4.dp)
-                ) {
-                    Text(
-                        it,
-                        color = Color.White,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
-                    )
-                }
+                VideoSpecBadge(
+                    label = it,
+                    onMediaOverlay = true,
+                    modifier = Modifier.padding(end = 2.dp)
+                )
+            }
+            IconButton(onClick = {
+                haptics.confirm()
+                onOpenPanel(PlayerPanelTab.SUBTITLE)
+            }) {
+                Icon(Icons.Default.Subtitles, "字幕与样式", tint = Color.White)
             }
             Box {
                 IconButton(onClick = { menuOpen = true }) {
@@ -1672,31 +1981,40 @@ private fun InlineVideoPlayer(
         }
         }
 
-        if (controlsVisible) {
-            Box(
-                Modifier
-                    .align(Alignment.Center)
-                    .size(if (fullscreen) 62.dp else 50.dp)
-                    .clip(CircleShape)
-                    .background(Color.Black.copy(alpha = 0.38f))
-                    .clickable {
+        AnimatedVisibility(
+            visible = controlsVisible,
+            enter = fadeIn(tween(160)) + scaleIn(MotionTokens.SnappyFloatSpec, initialScale = 0.88f),
+            exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.90f),
+            modifier = Modifier.align(Alignment.Center)
+        ) {
+            GlassSurface(
+                shape = CircleShape,
+                style = GlassStyle.CONTROL_OVERLAY,
+                dark = true,
+                modifier = Modifier
+                    .size(if (fullscreen) 64.dp else 52.dp)
+                    .pressScaleClickable(pressedScale = MotionTokens.PressScaleCompact) {
+                        haptics.confirm()
                         if (player.isPlaying) player.pause() else player.play()
-                    },
-                contentAlignment = Alignment.Center
+                    }
             ) {
-                Icon(
-                    if (playing) Icons.Default.Pause else Icons.Default.PlayArrow,
-                    if (playing) "暂停" else "播放",
-                    tint = Color.White,
-                    modifier = Modifier.size(if (fullscreen) 32.dp else 26.dp)
-                )
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Icon(
+                        if (playing) Icons.Default.Pause else Icons.Default.PlayArrow,
+                        if (playing) "暂停" else "播放",
+                        tint = Color.White,
+                        modifier = Modifier.size(if (fullscreen) 32.dp else 26.dp)
+                    )
+                }
             }
         }
 
         AnimatedVisibility(
             visible = controlsVisible,
-            enter = fadeIn(),
-            exit = fadeOut(),
+            enter = fadeIn(tween(MotionTokens.FadeInMs)) +
+                slideInVertically(MotionTokens.ResponsiveIntOffsetSpec) { it / 3 },
+            exit = fadeOut(tween(MotionTokens.FadeOutMs)) +
+                slideOutVertically(MotionTokens.ResponsiveIntOffsetSpec) { it / 3 },
             modifier = Modifier.align(Alignment.BottomCenter)
         ) {
         Column(
@@ -1704,107 +2022,202 @@ private fun InlineVideoPlayer(
                 .fillMaxWidth()
                 .background(
                     Brush.verticalGradient(
-                        listOf(Color.Transparent, Color.Black.copy(alpha = 0.82f))
+                        0f to Color.Transparent,
+                        0.45f to Color(0x6607090E),
+                        1f to Color(0xDC07090E)
                     )
                 )
                 .pointerInput(Unit) { detectTapGestures { interactTick++ } }
                 .navigationBarsPadding()
                 .padding(horizontal = 10.dp)
-                .padding(top = 8.dp, bottom = 12.dp)
+                .padding(top = 8.dp, bottom = 10.dp)
         ) {
             val dur = duration.coerceAtLeast(1L)
+            val draggingSeek = seekFraction != null
             val fraction = (seekFraction ?: (position.toFloat() / dur.toFloat())).coerceIn(0f, 1f)
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .height(32.dp)
-                    .pointerInput(player) {
-                        awaitEachGesture {
-                            val down = awaitFirstDown(requireUnconsumed = false)
-                            down.consume()
-                            val width = size.width.coerceAtLeast(1)
-                            var currentFrac = (down.position.x / width).coerceIn(0f, 1f)
-                            seekFraction = currentFrac
-                            interactTick++
-                            var committed = false
-                            try {
-                                while (true) {
-                                    val event = awaitPointerEvent()
-                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                    if (change.changedToUpIgnoreConsumed()) {
-                                        currentFrac = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                                        change.consume()
-                                        committed = true
-                                        break
-                                    }
-                                    if (!change.pressed) break
-                                    currentFrac = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                                    seekFraction = currentFrac
-                                    change.consume()
-                                }
-                            } finally {
-                                val d = latestDuration.takeIf { it > 0L } ?: player.duration
-                                if (committed && d > 0L) {
-                                    val targetMs = (currentFrac * d).toLong().coerceIn(0L, d)
-                                    player.seekTo(targetMs)
-                                    position = targetMs
-                                }
-                                seekFraction = null
-                                interactTick++
-                            }
+            val bufferFraction = (bufferedPosition.toFloat() / dur.toFloat()).coerceIn(fraction, 1f)
+            val trackHeight by animateDpAsState(
+                targetValue = if (draggingSeek) 6.dp else 3.dp,
+                animationSpec = MotionTokens.SnappyDpSpec,
+                label = "seekTrackHeight"
+            )
+            val thumbSize by animateDpAsState(
+                targetValue = if (draggingSeek) 18.dp else 12.dp,
+                animationSpec = MotionTokens.SnappyDpSpec,
+                label = "seekThumbSize"
+            )
+            val haloSize by animateDpAsState(
+                targetValue = if (draggingSeek) 30.dp else 0.dp,
+                animationSpec = MotionTokens.SnappyDpSpec,
+                label = "seekHaloSize"
+            )
+
+            Box(Modifier.fillMaxWidth()) {
+                seekFraction?.let { frac ->
+                    val targetMs = (frac * dur).toLong()
+                    val deltaMs = targetMs - seekStartMs
+                    val sign = if (deltaMs >= 0L) "+" else "-"
+                    val halfTooltipPx = with(density) { 58.dp.roundToPx() }
+                    val centerX = (seekBarWidthPx * frac).roundToInt()
+                        .coerceIn(halfTooltipPx, (seekBarWidthPx - halfTooltipPx).coerceAtLeast(halfTooltipPx))
+                    GlassSurface(
+                        shape = RoundedCornerShape(8.dp),
+                        style = GlassStyle.CONTROL_OVERLAY,
+                        dark = true,
+                        modifier = Modifier.offset {
+                            IntOffset(
+                                x = centerX - halfTooltipPx,
+                                y = -with(density) { 30.dp.roundToPx() }
+                            )
+                        }
+                    ) {
+                        Row(
+                            Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                formatMs(targetMs),
+                                style = tnumStyle(
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White
+                                )
+                            )
+                            Text(
+                                "$sign${formatMs(abs(deltaMs))}",
+                                style = tnumStyle(
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = DavTheme.AccentOrange
+                                )
+                            )
                         }
                     }
-            ) {
+                }
+
                 Box(
                     Modifier
-                        .align(Alignment.Center)
                         .fillMaxWidth()
-                        .height(3.dp)
-                        .clip(RoundedCornerShape(99.dp))
-                        .background(Color.White.copy(alpha = 0.24f))
-                )
-                Box(
-                    Modifier
-                        .align(Alignment.CenterStart)
-                        .fillMaxWidth(fraction)
-                        .height(3.dp)
-                        .clip(RoundedCornerShape(99.dp))
-                        .background(DavTheme.Coral)
-                )
-                Box(
-                    Modifier
-                        .align(Alignment.CenterStart)
-                        .fillMaxWidth(fraction.coerceAtLeast(0.015f))
-                        .height(32.dp)
+                        .height(40.dp)
+                        .onSizeChanged { seekBarWidthPx = it.width.coerceAtLeast(1) }
+                        .pointerInput(player) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                down.consume()
+                                val width = size.width.coerceAtLeast(1)
+                                var currentFrac = (down.position.x / width).coerceIn(0f, 1f)
+                                seekStartMs = player.currentPosition.coerceAtLeast(0L)
+                                var lastStep = (currentFrac * 20f).toInt()
+                                seekFraction = currentFrac
+                                haptics.confirm()
+                                interactTick++
+                                var committed = false
+                                try {
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                        if (change.changedToUpIgnoreConsumed()) {
+                                            currentFrac = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                            change.consume()
+                                            committed = true
+                                            break
+                                        }
+                                        if (!change.pressed) break
+                                        currentFrac = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                        val step = (currentFrac * 20f).toInt()
+                                        if (step != lastStep) {
+                                            lastStep = step
+                                            haptics.tick()
+                                        }
+                                        seekFraction = currentFrac
+                                        change.consume()
+                                    }
+                                } finally {
+                                    val d = latestDuration.takeIf { it > 0L } ?: player.duration
+                                    if (committed && d > 0L) {
+                                        val targetMs = (currentFrac * d).toLong().coerceIn(0L, d)
+                                        player.seekTo(targetMs)
+                                        position = targetMs
+                                    }
+                                    seekFraction = null
+                                    interactTick++
+                                }
+                            }
+                        }
                 ) {
                     Box(
                         Modifier
-                            .align(Alignment.CenterEnd)
-                            .size(12.dp)
-                            .clip(CircleShape)
-                            .background(DavTheme.Coral)
+                            .align(Alignment.Center)
+                            .fillMaxWidth()
+                            .height(trackHeight)
+                            .clip(RoundedCornerShape(99.dp))
+                            .background(Color.White.copy(alpha = 0.22f))
                     )
+                    Box(
+                        Modifier
+                            .align(Alignment.CenterStart)
+                            .fillMaxWidth(bufferFraction)
+                            .height(trackHeight)
+                            .clip(RoundedCornerShape(99.dp))
+                            .background(Color.White.copy(alpha = 0.34f))
+                    )
+                    Box(
+                        Modifier
+                            .align(Alignment.CenterStart)
+                            .fillMaxWidth(fraction)
+                            .height(trackHeight)
+                            .clip(RoundedCornerShape(99.dp))
+                            .background(DavTheme.BrandGradient)
+                    )
+                    val thumbOffsetPx = (seekBarWidthPx * fraction).roundToInt()
+                    Box(
+                        Modifier
+                            .align(Alignment.CenterStart)
+                            .offset { IntOffset(thumbOffsetPx - with(density) { 15.dp.roundToPx() }, 0) }
+                            .size(30.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (haloSize > 0.dp) {
+                            Box(
+                                Modifier
+                                    .size(haloSize)
+                                    .clip(CircleShape)
+                                    .background(DavTheme.Coral.copy(alpha = 0.28f))
+                            )
+                        }
+                        Box(
+                            Modifier
+                                .size(thumbSize)
+                                .clip(CircleShape)
+                                .background(DavTheme.Coral)
+                                .border(1.5.dp, Color.White, CircleShape)
+                        )
+                    }
                 }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     "${formatMs(seekFraction?.let { (it * dur).toLong() } ?: position)} / ${formatMs(duration)}",
-                    color = Color.White.copy(alpha = 0.86f),
-                    fontSize = 10.sp
+                    style = tnumStyle(fontSize = 10.sp, color = Color.White.copy(alpha = 0.88f))
                 )
                 Spacer(Modifier.weight(1f))
                 Box {
                     Box(
                         Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .clickable { decodeMenuOpen = true }
-                            .padding(horizontal = 7.dp, vertical = 3.dp)
+                            .glassBorder(RoundedCornerShape(7.dp), dark = true, onDarkOverlay = true)
+                            .pressScaleClickable(pressedScale = MotionTokens.PressScaleCompact) {
+                                decodeMenuOpen = true
+                            }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
                     ) {
                         Text(
                             decodeMode.label,
-                            color = Color.White.copy(alpha = 0.9f),
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.SemiBold
+                            style = tnumStyle(
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White.copy(alpha = 0.94f)
+                            )
                         )
                     }
                     DropdownMenu(
@@ -1818,35 +2231,58 @@ private fun InlineVideoPlayer(
                                 },
                                 onClick = {
                                     decodeMenuOpen = false
+                                    haptics.confirm()
                                     onSwitchDecodeMode(mode)
                                 }
                             )
                         }
                     }
                 }
-                Spacer(Modifier.width(4.dp))
+                Spacer(Modifier.width(6.dp))
                 Box(
                     Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable {
-                            val presets = listOf(1f, 1.25f, 1.5f, 2f)
-                            val next = presets[(presets.indexOf(speed).coerceAtLeast(0) + 1) % presets.size]
-                            speed = next
-                            player.setPlaybackSpeed(next)
-                            onSpeedChanged(next)
+                        .glassBorder(RoundedCornerShape(7.dp), dark = true, onDarkOverlay = true)
+                        .pressScaleClickable(pressedScale = MotionTokens.PressScaleCompact) {
+                            haptics.confirm()
+                            onOpenPanel(PlayerPanelTab.SUBTITLE)
                         }
-                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        "字幕",
+                        style = tnumStyle(
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White.copy(alpha = 0.94f)
+                        )
+                    )
+                }
+                Spacer(Modifier.width(6.dp))
+                Box(
+                    Modifier
+                        .glassBorder(RoundedCornerShape(7.dp), dark = true, onDarkOverlay = true)
+                        .pressScaleClickable(pressedScale = MotionTokens.PressScaleCompact) {
+                            haptics.confirm()
+                            onOpenPanel(PlayerPanelTab.SPEED)
+                        }
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
                 ) {
                     Text(
                         if (speed == 1f) "1.0x" else "${speed}x",
-                        color = Color.White.copy(alpha = 0.9f),
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold
+                        style = tnumStyle(
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White.copy(alpha = 0.94f)
+                        )
                     )
                 }
+                Spacer(Modifier.width(2.dp))
                 IconButton(
-                    onClick = onToggleFullscreen,
-                    modifier = Modifier.size(32.dp)
+                    onClick = {
+                        haptics.confirm()
+                        onToggleFullscreen()
+                    },
+                    modifier = Modifier.size(34.dp)
                 ) {
                     Icon(
                         if (fullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
@@ -1895,6 +2331,7 @@ private fun DetailCard(content: @Composable ColumnScope.() -> Unit) {
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
             .background(MaterialTheme.colorScheme.surface)
+            .border(1.dp, davExtra().hairline, RoundedCornerShape(16.dp))
             .padding(13.dp),
         content = content
     )
@@ -1929,8 +2366,7 @@ private fun DetailLine(label: String, value: String) {
         )
         Text(
             value,
-            fontSize = 11.sp,
-            color = MaterialTheme.colorScheme.onSurface,
+            style = tnumStyle(fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurface),
             maxLines = 2,
             overflow = TextOverflow.Ellipsis
         )

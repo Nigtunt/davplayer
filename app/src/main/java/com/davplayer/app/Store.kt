@@ -215,6 +215,24 @@ class Settings(ctx: Context) {
     var videoSyncLastSummary: String
         get() = sp.getString("videoSyncLastSummary", "") ?: ""
         set(v) = sp.edit().putString("videoSyncLastSummary", v).apply()
+
+    // ---------- 字幕样式偏好 ----------
+
+    var subtitleSizePreset: String
+        get() = sp.getString("subtitleSizePreset", "normal") ?: "normal"
+        set(v) = sp.edit().putString("subtitleSizePreset", v).apply()
+
+    var subtitleBackdrop: String
+        get() = sp.getString("subtitleBackdrop", "outline") ?: "outline"
+        set(v) = sp.edit().putString("subtitleBackdrop", v).apply()
+
+    var subtitleColor: String
+        get() = sp.getString("subtitleColor", "white") ?: "white"
+        set(v) = sp.edit().putString("subtitleColor", v).apply()
+
+    var subtitlePosition: String
+        get() = sp.getString("subtitlePosition", "mid") ?: "mid"
+        set(v) = sp.edit().putString("subtitlePosition", v).apply()
 }
 
 data class HistoryItem(
@@ -363,6 +381,57 @@ class HistoryStore(private val ctx: Context) {
             )
             writeAll(others + tombstone)
             coverFile(href).delete()
+        }
+    }
+
+    /** 批量删除播放历史（一次读写，保留同步墓碑） */
+    fun removeAll(hrefs: Collection<String>) {
+        if (hrefs.isEmpty()) return
+        synchronized(LOCK) {
+            val rawSet = hrefs.toSet()
+            val keySet = hrefs.mapNotNull { canonicalVideoKey(it).takeIf(String::isNotEmpty) }.toSet()
+            val all = listAllIncludingDeleted()
+            val now = System.currentTimeMillis()
+            val kept = mutableListOf<HistoryItem>()
+            val tombstones = mutableListOf<HistoryItem>()
+            val matchedKeys = mutableSetOf<String>()
+
+            all.forEach { item ->
+                val itemKey = canonicalVideoKey(item.href)
+                val hit = item.href in rawSet || (itemKey.isNotEmpty() && itemKey in keySet)
+                if (hit) {
+                    if (itemKey.isNotEmpty()) matchedKeys.add(itemKey)
+                    tombstones.add(
+                        HistoryItem(
+                            href = item.href,
+                            title = item.title,
+                            positionMs = 0L,
+                            durationMs = item.durationMs,
+                            updatedAt = item.updatedAt,
+                            deletedAt = maxOf(now, item.updatedAt + 1L)
+                        )
+                    )
+                } else {
+                    kept.add(item)
+                }
+            }
+            hrefs.forEach { href ->
+                val key = canonicalVideoKey(href)
+                if (key.isEmpty() || key !in matchedKeys) {
+                    tombstones.add(
+                        HistoryItem(
+                            href = href,
+                            title = "",
+                            positionMs = 0L,
+                            durationMs = 0L,
+                            updatedAt = now,
+                            deletedAt = now + 1L
+                        )
+                    )
+                }
+            }
+            writeAll(kept + tombstones)
+            hrefs.forEach { coverFile(it).delete() }
         }
     }
 
